@@ -384,7 +384,7 @@ def activities_from_shared_speciation(
 ) -> Dict[str, float]:
     """Ion activities (mol/kg water) on THE shared Davies speciation the pH solve uses.
 
-    Owner ruling 2026-10-08 (Hersh, AskUserQuestion), "Wait for two more steps", step 2: the twin's mineral saturation
+    Owner ruling 2026-10-08, step 2 of two: the twin's mineral saturation
     reads the speciation both engines share (``process_chemistry_reference.madm1_speciation``, pcm()) instead of this
     module's own ionic strength. Everything comes from ``speciation`` (the solve's result at ``T_K``): its ionic
     strength and Davies gammas, its acid constants, its molal basis (``molar_to_molal``) and its pH. Ca2+, Mg2+ and

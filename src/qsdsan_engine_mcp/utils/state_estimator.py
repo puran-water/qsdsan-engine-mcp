@@ -36,7 +36,7 @@ _ENGINE_I_COD = {
     "X_PP": 0.0,
 }
 
-# Pune/Nanded N/P/TSS calibration carried by the engine model defaults.
+# The N/P/TSS calibration carried by the engine model defaults.
 _ENGINE_I_N = {
     "S_I": DEFAULT_MASM2D_KWARGS["iN_SI"],
     "S_F": DEFAULT_MASM2D_KWARGS["iN_SF"],
