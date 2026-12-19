@@ -62,7 +62,7 @@ See [known issue details](KNOWN-ISSUES.md), [test results](TEST-RESULTS.md), [co
 
 See LICENSE, NOTICE and THIRD-PARTY-NOTICES for the wrapper and retained upstream material. External dependencies retain their own licenses.
 
-Built by [Puran Water](https://puranwater.com).
+Built on [QSDsan](https://github.com/QSD-Group/QSDsan) by the Quantitative Sustainable Design Group, with [BioSTEAM](https://github.com/BioSTEAMDevelopmentGroup/biosteam) and [Thermosteam](https://github.com/BioSTEAMDevelopmentGroup/thermosteam) by the BioSTEAM Development Group. Adapted as an MCP server by [Puran Water](https://puranwater.com).
 
 Historical source-suite snapshot: 27 error, 1544 passed, 7 skipped, 39 failed. These counts predate the cleaned standalone export; they are not its qualification result. Later repairs covered selected subsets only. See [historical quality scope](HISTORICAL-QUALITY.md).
 
