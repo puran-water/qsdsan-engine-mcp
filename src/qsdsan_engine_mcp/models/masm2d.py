@@ -74,6 +74,8 @@ import os as _os
 import numpy as _np
 from qsdsan import Processes as _Processes, CompiledProcesses as _CompiledProcesses
 from math import exp as _exp
+from math import isfinite as _isfinite
+from collections.abc import Mapping as _Mapping
 from qsdsan.process_models import Monod as _Monod, ion_speciation as _ion_speciation
 from qsdsan.process_models._asm2d import acid_base_rxn as _acid_base_rxn
 from qsdsan.utils import ospath as _ospath, data_path as _qs_data_path, load_data as _load_data
@@ -116,6 +118,45 @@ def _inhib(S_free, KI):
         return 1.0
     v = KI / (KI + (S_free if S_free > 0 else 0.0))
     return 1.0 if v > 1.0 else 0.0 if v < 0.0 else v
+
+def _aob_ic_limitation(p, S_IC, h, Kc1, Kc2):
+    """Inorganic-carbon limitation factor of the ammonia oxidisers, 1.0 when the term is off (the default).
+
+    One definition for both two-step models: ``rhos_masm2d_2n`` (where the sources, the species question and the
+    origin correction are discussed) multiplies the nitritation rate by it, the N2O variant its ammonia-oxidation
+    (AMO) step. ``ic_basis`` selects the origin-corrected Guisasola et al. 2007 sigmoid; ``K_HCO3_AOB`` > 0 the older
+    Monod / Hill form on bicarbonate.
+    """
+    ic_basis = p.get('ic_basis', None)
+    if ic_basis:
+        _co2, _hco3, _co3 = S_IC * _ion_speciation(h, Kc1, Kc2)
+        _a = p.get('ic_sigmoid_a', 0.0)
+        _k = p.get('ic_sigmoid_k', 1.0)
+        _x = max(_co2 if ic_basis == 'co2' else S_IC, 0.0)
+        _z = (_x - _a) / _k
+        _f = 1.0 / (1.0 + _exp(-_z)) if _z > -700.0 else 0.0
+        _f0 = 1.0 / (1.0 + _exp(_a / _k)) if _a / _k < 700.0 else 0.0
+        return min(max((_f - _f0) / (1.0 - _f0), 0.0), 1.0) if _f0 < 1.0 else 1.0
+    if p.get('K_HCO3_AOB', 0.0) > 0:
+        K_hco3 = p['K_HCO3_AOB']
+        _co2, _hco3, _co3 = S_IC * _ion_speciation(h, Kc1, Kc2)
+        n = p.get('n_HCO3_AOB', 1.0)
+        if n == 1.0:
+            return _M(max(_hco3, 0.0), K_hco3)
+        _b = max(_hco3, 0.0) ** n
+        return _b / (K_hco3 ** n + _b) if _b > 0 else 0.0
+    return 1.0
+
+def _aob_low_ph_limitation(p, h):
+    """Low-pH cessation factor of the ammonia oxidisers (Fumasoli et al. 2015 Model 3), 1.0 when the term is off
+    (``pH_min_AOB`` None, the default). One definition for both two-step models; discussed in ``rhos_masm2d_2n``."""
+    ph_min = p.get('pH_min_AOB')
+    if ph_min is None:
+        return 1.0
+    pH_now = -_np.log10(max(h, 1e-14))
+    if pH_now <= ph_min:
+        return 0.0
+    return 1.0 - 10.0 ** (p.get('K_pH_AOB', 2.3) * (ph_min - pH_now))
 
 def rhos_masm2d_2n(state_arr, params, acceptor_dependent_decay=True, h=None):
     """Process rates for two-step nitrification/denitrification mASM2d with FA/FNA inhibition.
@@ -194,36 +235,8 @@ def rhos_masm2d_2n(state_arr, params, acceptor_dependent_decay=True, h=None):
         rhos[19] = pplys
         rhos[20] = phalys
     nut_P = _M(S_PO4, p['K_P_AUT'])
-    ic_basis = p.get('ic_basis', None)
-    if ic_basis:
-        _co2, _hco3, _co3 = S_IC * _ion_speciation(h, Kc1, Kc2)
-        _a = p.get('ic_sigmoid_a', 0.0)
-        _k = p.get('ic_sigmoid_k', 1.0)
-        _x = max(_co2 if ic_basis == 'co2' else S_IC, 0.0)
-        _z = (_x - _a) / _k
-        _f = 1.0 / (1.0 + _exp(-_z)) if _z > -700.0 else 0.0
-        _f0 = 1.0 / (1.0 + _exp(_a / _k)) if _a / _k < 700.0 else 0.0
-        ic_lim = min(max((_f - _f0) / (1.0 - _f0), 0.0), 1.0) if _f0 < 1.0 else 1.0
-    elif p.get('K_HCO3_AOB', 0.0) > 0:
-        K_hco3 = p['K_HCO3_AOB']
-        _co2, _hco3, _co3 = S_IC * _ion_speciation(h, Kc1, Kc2)
-        n = p.get('n_HCO3_AOB', 1.0)
-        if n == 1.0:
-            ic_lim = _M(max(_hco3, 0.0), K_hco3)
-        else:
-            _b = max(_hco3, 0.0) ** n
-            ic_lim = _b / (K_hco3 ** n + _b) if _b > 0 else 0.0
-    else:
-        ic_lim = 1.0
-    ph_min = p.get('pH_min_AOB')
-    if ph_min is not None:
-        pH_now = -_np.log10(max(h, 1e-14))
-        if pH_now <= ph_min:
-            ph_lim = 0.0
-        else:
-            ph_lim = 1.0 - 10.0 ** (p.get('K_pH_AOB', 2.3) * (ph_min - pH_now))
-    else:
-        ph_lim = 1.0
+    ic_lim = _aob_ic_limitation(p, S_IC, h, Kc1, Kc2)
+    ph_lim = _aob_low_ph_limitation(p, h)
     rhos[21] = p['mu_AOB'] * X_AOB * _M(S_O2, p['K_O2_AOB']) * _M(S_NH4, p['K_NH4_AOB']) * nut_P * ic_lim * ph_lim * _inhib(FA, p['KI_FA_AOB']) * _inhib(FNA, p['KI_FNA_AOB'])
     rhos[22] = p['mu_NOB'] * X_NOB * _M(S_O2, p['K_O2_NOB']) * _M(S_NO2, p['K_NO2_NOB']) * nut_P * _inhib(FA, p['KI_FA_NOB']) * _inhib(FNA, p['KI_FNA_NOB'])
     aob_dec = p['b_AOB'] * X_AOB
@@ -293,6 +306,73 @@ def generate_masm2d_inoculum(target_mlvss_mg_L: float=3500.0, x_aut_fraction: fl
     logger.info('Generated mASM2d inoculum: MLVSS=%.0f mg/L, S_IC=%.1f mg-C/L, X_AUT=%.0f mg COD/L', target_mlvss_mg_L, base['S_IC'], base.get('X_AUT', 0))
     return base
 _R_L_ATM = 0.0820573
+NITRIFIER_RATES_RULE = "a two-step nitrification model built at a stated temperature takes its nitrifier growth and decay at that temperature from the house nitrification temperature basis (its nitrifier_rates_at, the above-optimum growth term opt-in), the one the nitrification twin uses, written by models.masm2d.set_nitrifier_rates and recorded on the model as nitrifier_rates; a rate the caller states is written as given and named in that record; a model built with no temperature keeps its constructor values. mASM2d2N takes mu_AOB, mu_NOB, b_AOB and b_NOB as the basis gives them; mASM2d2N_N2O takes mu_NOB, b_AOB and b_NOB as given and carries ammonia-oxidiser growth as the basis's temperature factor mu_AOB(T) / mu_AOB(20 C) on its own 20 C q_AOB_AMO and q_AOB_HAO, the two rates its source file gives the growth-rate temperature dependency (the N2O pathway rates carry none there, and none here). Refused by name: a model that is not a two-step model, a rate name the model does not carry, a rate that is not a finite number >= 0, a basis that misses a rate or has no positive 20 C reference, a source that is not text"
+NITRIFIER_BASIS_NAMES = ('mu_AOB', 'mu_NOB', 'b_AOB', 'b_NOB', 'mu_AOB_20C')
+
+class NitrifierRatesRefused(ValueError):
+    """A nitrifier rate set a two-step model cannot take; the message names it (NITRIFIER_RATES_RULE)."""
+
+def _checked_rates(rates, names, what):
+    """``rates`` as {name: finite float >= 0} over ``names``, or a refusal naming the entry."""
+    if rates is None:
+        return {}
+    if not isinstance(rates, _Mapping):
+        raise NitrifierRatesRefused(f'{what} must map a rate name to its value in 1/d, got {rates!r}')
+    unknown = sorted((str(key) for key in rates if key not in names))
+    if unknown:
+        raise NitrifierRatesRefused(f'{what} names {unknown}; the rates this model carries are {list(names)} ({NITRIFIER_RATES_RULE})')
+    checked = {}
+    for name in names:
+        if name not in rates:
+            continue
+        value = rates[name]
+        number = None
+        if value is not None and (not isinstance(value, (bool, str, bytes))):
+            try:
+                number = float(value)
+            except (TypeError, ValueError):
+                number = None
+        if number is None or not _isfinite(number) or number < 0:
+            raise NitrifierRatesRefused(f'{what}: {name}={value!r} is not a finite number >= 0 in 1/d')
+        checked[name] = number
+    return checked
+
+def _nitrifier_rates_record(model, *, from_basis=(), stated=(), source, at=None):
+    params = model.rate_function._params
+    return {'rates_per_d': {name: float(params[name]) for name in type(model)._nitrifier_rate_params}, 'from_basis': sorted(from_basis), 'stated': sorted(stated), 'source': source, 'basis_at': dict(at) if at is not None else None}
+
+def set_nitrifier_rates(model, basis=None, *, stated=None, source, at=None):
+    """NITRIFIER_RATES_RULE: write a two-step model's nitrifier growth and decay rates in place and record them.
+
+    ``basis`` is the temperature basis's rate set (``NITRIFIER_BASIS_NAMES``, 1/d) or None; ``stated`` the rates the
+    caller states, by the model's own parameter names, each written as given in place of the basis's; ``source`` says
+    where the set comes from; ``at`` is what the basis was evaluated at (temperature, extrapolation flag, the
+    above-optimum switch), kept on the record as ``basis_at``. Returns the record it leaves on the model as
+    ``nitrifier_rates``.
+    """
+    names = getattr(type(model), '_nitrifier_rate_params', None)
+    if not names:
+        raise NitrifierRatesRefused(f'{type(model).__name__} is not a two-step nitrification model ({NITRIFIER_RATES_RULE})')
+    if not isinstance(source, str) or not source.strip():
+        raise NitrifierRatesRefused(f'a nitrifier rate set names its source as text, got {source!r}')
+    if at is not None and (not isinstance(at, _Mapping)):
+        raise NitrifierRatesRefused(f'what the basis was evaluated at must be a mapping, got {at!r}')
+    stated = _checked_rates(stated, names, 'stated nitrifier rates')
+    values = {}
+    if basis is not None:
+        basis = _checked_rates(basis, NITRIFIER_BASIS_NAMES, 'the nitrifier temperature basis')
+        missing = [name for name in NITRIFIER_BASIS_NAMES if name not in basis]
+        if missing:
+            raise NitrifierRatesRefused(f'the nitrifier temperature basis misses {missing} ({NITRIFIER_RATES_RULE})')
+        if basis['mu_AOB_20C'] <= 0:
+            raise NitrifierRatesRefused("the nitrifier temperature basis's mu_AOB_20C, the reference of the temperature factor, must be > 0")
+        values.update(model._nitrifier_params_at(basis))
+    from_basis = set(values) - set(stated)
+    values.update(stated)
+    model.rate_function._params.update(values)
+    record = _nitrifier_rates_record(model, from_basis=from_basis, stated=stated, source=source.strip(), at=at if basis is not None else None)
+    model.__dict__['nitrifier_rates'] = record
+    return record
 
 class ModifiedASM2d(_CompiledProcesses):
     """Two-step nitrification/denitrification mASM2d (``mASM2d2N``) with FA/FNA inhibition.
@@ -309,6 +389,11 @@ class ModifiedASM2d(_CompiledProcesses):
     _kinetic_params = ('k_h', 'mu_H', 'mu_PAO', 'mu_AOB', 'mu_NOB', 'q_fe', 'q_PHA', 'q_PP', 'b_H', 'b_PAO', 'b_PP', 'b_PHA', 'b_AOB', 'b_NOB', 'eta_NO3', 'eta_fe', 'eta_NO3_H', 'eta_NO2_H', 'eta_NO3_PAO', 'eta_NO2_PAO', 'eta_NO3_Hl', 'eta_NO3_PAOl', 'eta_NO3_PPl', 'eta_NO3_PHAl', 'eta_NO3_AUTl', 'K_O2', 'K_O2_H', 'K_O2_PAO', 'K_O2_AOB', 'K_O2_NOB', 'K_NO3', 'K_NO3_H', 'K_NO2_H', 'K_NO3_PAO', 'K_NO2_PAO', 'K_NO3_AUT', 'K_X', 'K_F', 'K_fe', 'K_A_H', 'K_A_PAO', 'K_NH4_H', 'K_NH4_PAO', 'K_NH4_AOB', 'K_NO2_NOB', 'K_P_H', 'K_P_PAO', 'K_P_AUT', 'K_P_S', 'K_PP', 'K_MAX', 'K_IPP', 'K_PHA', 'KI_FA_AOB', 'KI_FA_NOB', 'KI_FNA_AOB', 'KI_FNA_NOB', 'k_mmp', 'Ksp', 'K_dis', 'K_AlOH', 'K_FeOH', 'Ka', 'Ka_hno2', 'cmps')
     _acid_base_pairs = (('H+', 'OH-'), ('NH4+', 'NH3'), ('CO2', 'HCO3-'), ('HCO3-', 'CO3-2'), ('H3PO4', 'H2PO4-'), ('H2PO4-', 'HPO4-2'), ('HPO4-2', 'PO4-3'), ('HAc', 'Ac-'))
     _precipitates = ('X_CaCO3', 'X_struv', 'X_newb', 'X_ACP', 'X_MgCO3', 'X_AlPO4', 'X_FePO4')
+    _nitrifier_rate_params = ('mu_AOB', 'mu_NOB', 'b_AOB', 'b_NOB')
+
+    def _nitrifier_params_at(self, basis):
+        """NITRIFIER_RATES_RULE: the temperature basis's rates as this model's parameters (taken as given)."""
+        return {name: basis[name] for name in self._nitrifier_rate_params}
 
     def __new__(cls, components=None, path=None, electron_acceptor_dependent_decay=True, pH_ctrl=None, f_SI=0.0, Y_H=0.625, Y_PAO=0.625, Y_PO4=0.4, Y_PHA=0.2, Y_AOB=0.18, Y_NOB=0.06, f_XI_H=0.1, f_XI_PAO=0.1, f_XI_AUT=0.1, k_h=3.0, mu_H=6.0, mu_PAO=1.0, mu_AOB=0.9, mu_NOB=0.65, q_fe=3.0, q_PHA=3.0, q_PP=1.5, b_H=0.4, b_PAO=0.2, b_PP=0.2, b_PHA=0.2, b_AOB=0.15, b_NOB=0.22, eta_NO3=0.6, eta_fe=0.4, eta_NO3_H=0.8, eta_NO2_H=0.8, eta_NO3_PAO=0.6, eta_NO2_PAO=0.6, eta_NO3_Hl=0.5, eta_NO3_PAOl=0.33, eta_NO3_PPl=0.33, eta_NO3_PHAl=0.33, eta_NO3_AUTl=0.33, K_O2=0.2, K_O2_H=0.2, K_O2_PAO=0.2, K_O2_AOB=0.8, K_O2_NOB=0.8, K_NO3=0.5, K_NO3_H=0.5, K_NO2_H=0.5, K_NO3_PAO=0.5, K_NO2_PAO=0.5, K_NO3_AUT=0.5, K_X=0.1, K_F=4.0, K_fe=4.0, K_A_H=4.0, K_A_PAO=4.0, K_NH4_H=0.05, K_NH4_PAO=0.05, K_NH4_AOB=0.14, K_NO2_NOB=0.28, K_P_H=0.01, K_P_PAO=0.01, K_P_AUT=0.01, K_P_S=0.2, K_PP=0.01, K_MAX=0.34, K_IPP=0.02, K_PHA=0.01, KI_FA_AOB=100.0, KI_FA_NOB=0.5, KI_FNA_AOB=0.5, KI_FNA_NOB=0.026, K_HCO3_AOB=0.0, n_HCO3_AOB=1.0, ic_basis=None, ic_sigmoid_a=0.0, ic_sigmoid_k=1.0, pH_min_AOB=None, K_pH_AOB=2.3, k_mmp=(8.4, 240, 1.0, 72, 1.0, 1e-05, 1e-05), pKsp=(8.45, 13.5, 5.7, 29.1, 7.4, 18.2, 26.4), K_dis=(1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0), K_AlOH=0.001, K_FeOH=0.001, pKa=(14, 9.25, 6.37, 10.32, 2.12, 7.21, 12.32, 4.76), pKa_hno2=3.25, T_op_K=None, growth_n_source=_NOX.NH4_THEN_NOX, k_nox_n_source_mg_n_l=None, **kwargs):
         if T_op_K is not None:
@@ -373,6 +458,7 @@ class ModifiedASM2d(_CompiledProcesses):
         self.rate_function._params = dict(k_h=k_h, mu_H=mu_H, mu_PAO=mu_PAO, mu_AOB=mu_AOB, mu_NOB=mu_NOB, q_fe=q_fe, q_PHA=q_PHA, q_PP=q_PP, b_H=b_H, b_PAO=b_PAO, b_PP=b_PP, b_PHA=b_PHA, b_AOB=b_AOB, b_NOB=b_NOB, eta_NO3=eta_NO3, eta_fe=eta_fe, eta_NO3_H=eta_NO3_H, eta_NO2_H=eta_NO2_H, eta_NO3_PAO=eta_NO3_PAO, eta_NO2_PAO=eta_NO2_PAO, eta_NO3_Hl=eta_NO3_Hl, eta_NO3_PAOl=eta_NO3_PAOl, eta_NO3_PPl=eta_NO3_PPl, eta_NO3_PHAl=eta_NO3_PHAl, eta_NO3_AUTl=eta_NO3_AUTl, K_O2=K_O2, K_O2_H=K_O2_H, K_O2_PAO=K_O2_PAO, K_O2_AOB=K_O2_AOB, K_O2_NOB=K_O2_NOB, K_NO3=K_NO3, K_NO3_H=K_NO3_H, K_NO2_H=K_NO2_H, K_NO3_PAO=K_NO3_PAO, K_NO2_PAO=K_NO2_PAO, K_NO3_AUT=K_NO3_AUT, K_X=K_X, K_F=K_F, K_fe=K_fe, K_A_H=K_A_H, K_A_PAO=K_A_PAO, K_NH4_H=K_NH4_H, K_NH4_PAO=K_NH4_PAO, K_NH4_AOB=K_NH4_AOB, K_NO2_NOB=K_NO2_NOB, K_P_H=K_P_H, K_P_PAO=K_P_PAO, K_P_AUT=K_P_AUT, K_P_S=K_P_S, K_PP=K_PP, K_MAX=K_MAX, K_IPP=K_IPP, K_PHA=K_PHA, KI_FA_AOB=KI_FA_AOB, KI_FA_NOB=KI_FA_NOB, KI_FNA_AOB=KI_FNA_AOB, KI_FNA_NOB=KI_FNA_NOB, K_HCO3_AOB=K_HCO3_AOB, n_HCO3_AOB=n_HCO3_AOB, ic_basis=ic_basis, ic_sigmoid_a=ic_sigmoid_a, ic_sigmoid_k=ic_sigmoid_k, pH_min_AOB=pH_min_AOB, K_pH_AOB=K_pH_AOB, k_mmp=_np.array(k_mmp), Ksp=Ksp_mass, K_dis=_np.array(K_dis), K_AlOH=K_AlOH, K_FeOH=K_FeOH, Ka=Ka, Ka_hno2=10 ** (-pKa_hno2), cmps=cmps)
         dct['growth_n_source'] = _NOX.growth_n_source_record(plan, k_nox_n_source_mg_n_l, self.rate_function._params)
         dct['solve_pH'] = solve_pH_2n
+        dct['nitrifier_rates'] = _nitrifier_rates_record(self, source="constructor arguments (the model's 20 C defaults unless the caller stated them)")
         dct['K_Henry'] = [K * mol_to_mass[cmps.index(i)] * 1000 for K, i in zip(cls.K_Henry, cls.gas_IDs)]
         dct['H_cc'] = [1.0 / (K * _R_L_ATM * 298.15) for K in cls.K_Henry_molar_298]
         return self

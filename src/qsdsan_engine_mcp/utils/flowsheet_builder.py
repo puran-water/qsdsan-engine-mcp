@@ -1019,7 +1019,7 @@ def _resolve_aeration_kwarg(kwargs: Dict[str, Any], *, unit_id: str, model_type:
             if model_type in _AERATION_FAIL_CLOSED_MODELS:
                 raise AerationSpecError(f"Unit '{unit_id}': aeration={value} is a DO setpoint, which pins dissolved oxygen and forces its derivative to zero -- oxygen supply becomes infinite and oxygen limitation cannot be represented. Model '{model_type}' exists to resolve exactly that. Pass an aeration spec dict instead, e.g. {{'mode': 'fixed_airflow', 'Q_air_scfm': 1600, 'alpha': 0.6, 'SOTE': 0.30, 'd_submergence': 5.0}}.")
     return duties
-SHARED_PROCESS_MODEL_RULE = 'the reactors of one compile share one stock process model per (model type, construction temperature, component set) unless a unit states its own; the default is built once, never eagerly per unit (utils.flowsheet_builder._shared_process_model)'
+SHARED_PROCESS_MODEL_RULE = 'the reactors of one compile share one stock process model per (model type, construction temperature, component set, stated growth N source, stated nitrifier kinetics) unless a unit states its own; the default is built once, never eagerly per unit (utils.flowsheet_builder._shared_process_model)'
 _SHARED_STOCK_MODELS = ('ASM2d', 'mASM2d', 'mASM2d2N', 'mASM2d2N_N2O', 'ASM1')
 GROWTH_N_SOURCE_MODELS = ('mASM2d', 'mASM2d2N')
 GROWTH_N_SOURCE_PARAM_RULE = "HOUSE-ASM-NOX-AS-N-SOURCE-DEFAULT-20261206: a CSTR, CompletelyMixedMBR or SBR unit on mASM2d or mASM2d2N may state growth_n_source among its params ({'form': 'nh4_then_nox' | 'nh4_only', 'source': str, 'k_nox_n_source_mg_n_l': float}; a bare form string reads as {'form': it}); the builder pops it, never forwarding it to QSDsan, builds the shared model on it and keys the shared-model cache on it. Unstated, or the default form with no half-saturation, is the default; nh4_only or a stated half-saturation is a study variant that names its source; another model, a stated suspended_growth_model, an unknown key or form refuses by name (utils.flowsheet_builder._growth_n_source_option)"
@@ -1056,13 +1056,102 @@ def _growth_n_source_option(kwargs: Dict[str, Any], *, unit_id: str, model_type:
     if source is None:
         raise ValueError(f"Unit '{unit_id}': growth_n_source {form} (a study variant) names its source ({GROWTH_N_SOURCE_PARAM_RULE})")
     return (form, source, None if k is None else float(k))
+NITRIFIER_KINETICS_MODELS = ('mASM2d2N', 'mASM2d2N_N2O')
+NITRIFIER_KINETICS_PARAM_RULE = "a CSTR, CompletelyMixedMBR or SBR unit on mASM2d2N or mASM2d2N_N2O that states a temperature (T_op_K, else T) and no suspended_growth_model of its own takes its nitrifier growth and decay at that temperature from the house temperature basis, as the nitrification twin does (models.masm2d.NITRIFIER_RATES_RULE); a unit that states no temperature keeps the model's constructor rates. A unit may state nitrifier_kinetics among its params ({'rates': {name: value in 1/d}, 'source': str, 'above_optimum': bool}; an engineering input of CSTR and CompletelyMixedMBR, core.unit_registry); the builder pops it, never forwarding it to QSDsan, and keys the shared-model cache on it. A stated rate (by the model's own name: mu_AOB, mu_NOB, b_AOB, b_NOB on mASM2d2N; q_AOB_AMO, q_AOB_HAO, mu_NOB, b_AOB, b_NOB on mASM2d2N_N2O) is a study variant that names its source and is written as given in place of the basis's; above_optimum (default false) opts in to the basis's above-optimum growth term. A temperature outside the span of the basis's anchors is carried and flagged extrapolated, never refused. Refused by name: another model, a stated suspended_growth_model, an unknown key or rate name, a rate that is not a finite number >= 0, stated rates with no source, above_optimum that is not true or false, or above_optimum with no stated temperature or where the house basis is not installed (utils.flowsheet_builder._nitrifier_kinetics_option, _apply_nitrifier_kinetics)"
 
-def _shared_process_model(model_type: str, T_op_K: Any, cmps: Any, cache: Optional[Dict[Tuple[Any, ...], Any]], growth_n_source: Optional[Tuple[str, Optional[str], Optional[float]]]=None) -> Any:
+def _two_step_model_class(model_type: str) -> Any:
+    if model_type == 'mASM2d2N':
+        from qsdsan_engine_mcp.models.masm2d import ModifiedASM2d
+        return ModifiedASM2d
+    from qsdsan_engine_mcp.models.masm2d_n2o import ModifiedASM2d_N2O
+    return ModifiedASM2d_N2O
+
+def _nitrifier_kinetics_option(kwargs: Dict[str, Any], *, unit_id: str, model_type: Optional[str], temperature_K: Optional[float]) -> Optional[Tuple[bool, Tuple[Tuple[str, float], ...], Optional[str]]]:
+    """NITRIFIER_KINETICS_PARAM_RULE: the unit's stated nitrifier kinetics, popped from ``kwargs``, as (above_optimum,
+    stated rates, source); None for the default (the temperature basis alone, the above-optimum term off)."""
+    raw = kwargs.pop('nitrifier_kinetics', None)
+    if raw is None:
+        return None
+    if not isinstance(raw, dict) or set(raw) - {'rates', 'source', 'above_optimum'}:
+        raise ValueError(f"Unit '{unit_id}': nitrifier_kinetics={raw!r} is not a dict of rates, source and above_optimum ({NITRIFIER_KINETICS_PARAM_RULE})")
+    if model_type not in NITRIFIER_KINETICS_MODELS:
+        raise ValueError(f"Unit '{unit_id}': nitrifier_kinetics is stated on {model_type!r}; only {NITRIFIER_KINETICS_MODELS} carry it ({NITRIFIER_KINETICS_PARAM_RULE})")
+    if 'suspended_growth_model' in kwargs:
+        raise ValueError(f"Unit '{unit_id}': nitrifier_kinetics is stated beside its own suspended_growth_model; the model given carries its own rates ({NITRIFIER_KINETICS_PARAM_RULE})")
+    above = raw.get('above_optimum', False)
+    if not isinstance(above, bool):
+        raise ValueError(f"Unit '{unit_id}': nitrifier_kinetics above_optimum must be true or false, got {above!r}")
+    from qsdsan_engine_mcp.models.masm2d import NitrifierRatesRefused, _checked_rates
+    try:
+        stated = _checked_rates(raw.get('rates'), _two_step_model_class(model_type)._nitrifier_rate_params, f"Unit '{unit_id}': nitrifier_kinetics rates")
+    except NitrifierRatesRefused as error:
+        raise ValueError(str(error)) from None
+    source = raw.get('source')
+    if source is not None and (not isinstance(source, str)):
+        raise ValueError(f"Unit '{unit_id}': nitrifier_kinetics source {source!r} is not text")
+    source = (source or '').strip() or None
+    if stated and source is None:
+        raise ValueError(f"Unit '{unit_id}': stated nitrifier rates (a study variant) name their source ({NITRIFIER_KINETICS_PARAM_RULE})")
+    if above and temperature_K is None:
+        raise ValueError(f"Unit '{unit_id}': nitrifier_kinetics above_optimum is stated with no temperature (T_op_K) to evaluate it at ({NITRIFIER_KINETICS_PARAM_RULE})")
+    if not stated and (not above):
+        return None
+    return (above, tuple(sorted(stated.items())), source)
+
+def _house_nitrifier_basis(temperature_c: float, above_optimum: bool) -> Optional[Tuple[Dict[str, float], Dict[str, Any]]]:
+    """NITRIFIER_KINETICS_PARAM_RULE: the house temperature basis at ``temperature_c`` as (the rate set
+    models.masm2d.set_nitrifier_rates takes, what it was evaluated at and its provenance); None where the house
+    nitrification basis is not installed (the published engine package), the build then keeping the constructor's
+    rates as it did."""
+    try:
+        from puran_mcp_support.engineering.heuristics.nitrification.temperature import ANCHOR_20C, nitrifier_rates_at
+    except ModuleNotFoundError as error:
+        if 'nitrification' not in (error.name or ''):
+            raise
+        return None
+    rates = nitrifier_rates_at(temperature_c, quiet=True, above_optimum=True) if above_optimum else nitrifier_rates_at(temperature_c, quiet=True)
+    basis = {'mu_AOB': rates.mu_AOB, 'mu_NOB': rates.mu_NOB, 'b_AOB': rates.b_AOB, 'b_NOB': rates.b_NOB, 'mu_AOB_20C': ANCHOR_20C['mu_AOB']}
+    return (basis, {'temperature_c': rates.temperature_C, 'extrapolated': bool(rates.extrapolated), 'above_optimum': bool(above_optimum), 'provenance': rates.provenance})
+
+def _apply_nitrifier_kinetics(model: Any, model_type: str, T_op_K: Optional[float], option: Optional[Tuple[bool, Tuple[Tuple[str, float], ...], Optional[str]]]) -> Optional[Dict[str, Any]]:
+    """NITRIFIER_KINETICS_PARAM_RULE: write the two-step model's nitrifier growth and decay for this build (the house
+    basis at ``T_op_K``, then the unit's stated rates) and return the record left on the model; None when nothing is
+    written (no temperature, or no house basis installed, and no stated rate)."""
+    from qsdsan_engine_mcp.models.masm2d import set_nitrifier_rates
+    above, stated, stated_source = option or (False, (), None)
+    house = None
+    if T_op_K is not None:
+        try:
+            house = _house_nitrifier_basis(round(float(T_op_K) - 273.15, 9), above)
+        except ValueError as error:
+            raise ValueError(f'{model_type} at {float(T_op_K):g} K: {error}') from None
+        if house is None:
+            if above:
+                raise ValueError(f'{model_type}: nitrifier_kinetics above_optimum is stated, and the house nitrification temperature basis is not installed ({NITRIFIER_KINETICS_PARAM_RULE})')
+            logger.warning("%s at %.2f K: the house nitrification temperature basis is not installed, so nitrifier growth and decay stay at the model's constructor (20 C) values.", model_type, float(T_op_K))
+    if house is None and (not stated):
+        return None
+    basis, at = house if house is not None else (None, None)
+    parts = []
+    if at is not None:
+        parts.append(f'house nitrification temperature basis at {at['temperature_c']:g} C ({at['provenance']})')
+        if at['extrapolated']:
+            parts.append("EXTRAPOLATED: outside the temperature span of the basis's anchors")
+    if stated:
+        parts.append(f'stated by the unit: {', '.join((name for name, _ in stated))} ({stated_source})')
+    record = set_nitrifier_rates(model, basis, stated=dict(stated), source='; '.join(parts), at=at)
+    if at is not None and at['extrapolated']:
+        logger.warning("%s: nitrifier growth and decay at %.1f C are EXTRAPOLATED, outside the temperature span of the house basis's anchors; treat the result as a band, not a value.", model_type, at['temperature_c'])
+    logger.info('%s nitrifier rates (1/d): %s; %s', model_type, record['rates_per_d'], record['source'])
+    return record
+
+def _shared_process_model(model_type: str, T_op_K: Any, cmps: Any, cache: Optional[Dict[Tuple[Any, ...], Any]], growth_n_source: Optional[Tuple[str, Optional[str], Optional[float]]]=None, nitrifier_kinetics: Optional[Tuple[bool, Tuple[Tuple[str, float], ...], Optional[str]]]=None) -> Any:
     """SHARED_PROCESS_MODEL_RULE: the compile's one stock model for ``model_type`` (built on first use), on the stated
-    ``growth_n_source`` (GROWTH_N_SOURCE_PARAM_RULE; None, the default), which keys the cache."""
+    ``growth_n_source`` (GROWTH_N_SOURCE_PARAM_RULE; None, the default) and ``nitrifier_kinetics``
+    (NITRIFIER_KINETICS_PARAM_RULE; None, the default), which key the cache."""
     from qsdsan import process_models as pc
     takes_temperature = model_type in ('mASM2d2N', 'mASM2d2N_N2O')
-    key = (model_type, T_op_K if takes_temperature else None, id(cmps), growth_n_source)
+    key = (model_type, T_op_K if takes_temperature else None, id(cmps), growth_n_source, nitrifier_kinetics)
     if cache is not None and key in cache:
         return cache[key]
     form, source, k_nox = growth_n_source or (None, None, None)
@@ -1089,6 +1178,8 @@ def _shared_process_model(model_type: str, T_op_K: Any, cmps: Any, cache: Option
         model = pc.ASM1()
     else:
         raise ValueError(f'no stock process model for {model_type!r}')
+    if model_type in NITRIFIER_KINETICS_MODELS:
+        _apply_nitrifier_kinetics(model, model_type, T_op_K, nitrifier_kinetics)
     if cache is not None:
         cache[key] = model
     return model
@@ -1165,9 +1256,10 @@ def _create_san_unit(unit_id: str, config: 'UnitConfig', stream_registry: Dict[s
         install_speciated_stripping_guard()
         _T_op_K = _resolve_model_temperature_K(kwargs, unit_id=unit_id, model_type=model_type)
         _n_source = _growth_n_source_option(kwargs, unit_id=unit_id, model_type=model_type)
+        _nitrifiers = _nitrifier_kinetics_option(kwargs, unit_id=unit_id, model_type=model_type, temperature_K=_T_op_K)
         if model_type in _SHARED_STOCK_MODELS:
             if 'suspended_growth_model' not in kwargs:
-                kwargs['suspended_growth_model'] = _shared_process_model(model_type, _T_op_K, cmps, process_model_cache, _n_source)
+                kwargs['suspended_growth_model'] = _shared_process_model(model_type, _T_op_K, cmps, process_model_cache, _n_source, _nitrifiers)
             if model_type == 'ASM1':
                 if kwargs.get('DO_ID') == 'S_O2':
                     kwargs['DO_ID'] = 'S_O'
@@ -1222,9 +1314,10 @@ def _create_san_unit(unit_id: str, config: 'UnitConfig', stream_registry: Dict[s
         from qsdsan import process_models as pc
         _T_op_K = _resolve_model_temperature_K(kwargs, unit_id=unit_id, model_type=model_type)
         _n_source = _growth_n_source_option(kwargs, unit_id=unit_id, model_type=model_type)
+        _nitrifiers = _nitrifier_kinetics_option(kwargs, unit_id=unit_id, model_type=model_type, temperature_K=_T_op_K)
         if model_type in _SHARED_STOCK_MODELS:
             if 'suspended_growth_model' not in kwargs:
-                kwargs['suspended_growth_model'] = _shared_process_model(model_type, _T_op_K, cmps, process_model_cache, _n_source)
+                kwargs['suspended_growth_model'] = _shared_process_model(model_type, _T_op_K, cmps, process_model_cache, _n_source, _nitrifiers)
     unit = unit_class(**kwargs)
     if _pending_aeration_duties:
         from qsdsan_engine_mcp.core.aeration_spec import DUTY_ATTR
