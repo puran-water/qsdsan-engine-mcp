@@ -56,7 +56,7 @@ from qsdsan_engine_mcp.utils.flowsheet_refs import compute_effective_model as co
 from qsdsan_engine_mcp.utils.srt_preflight import format_missing_biomass_seed_error, session_has_biomass_seed
 from qsdsan_engine_mcp.utils.simulation_seed_compiler import build_plan_from_simulation_seeds
 from qsdsan_engine_mcp.utils.stream_roles import derive_session_stream_roles, invert_stream_roles
-from qsdsan_engine_mcp.utils.session_startup import NITRIFICATION_EXTENSIONS_KEY, apply_session_startup, checked_nitrification_extensions, set_session_nitrification_extensions
+from qsdsan_engine_mcp.utils.session_startup import NITRIFICATION_EXTENSIONS_KEY, apply_session_startup, checked_nitrification_extensions, session_nitrification_extensions, set_session_nitrification_extensions
 from qsdsan_engine_mcp.utils.flowsheet_session import FlowsheetSession, FlowsheetSessionManager, StreamConfig, UnitConfig, ConnectionConfig
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
@@ -1950,9 +1950,54 @@ async def update_stream(session_id: str, stream_id: str, updates: Dict[str, Any]
     except Exception as e:
         logger.error(f'update_stream failed: {e}', exc_info=True)
         return public_error(e, code='STREAM_UPDATE_FAILED', session_id=session_id, stream_id=stream_id)
+NITRIFICATION_EXTENSIONS_UPDATE_RULE = "update_unit and set_unit_engineering_inputs take a reactor's own nitrification_extensions setting as create_unit does (utils.session_startup.NITRIFICATION_EXTENSIONS_SESSION_RULE): as the argument or inside engineering_inputs, from where it is taken out, checked for the unit's model type (the new one when the same call changes it) and unit type before anything is written, and stored with the session, the one store the tools write; the result names it in updated_fields, as it names every other field it changed, and carries no key its strict output contract does not declare (the stored value is the session's record). Null inside engineering_inputs drops the unit's own setting, so the session's governs; the argument omitted leaves it unchanged. A setting the unit already carries on its engineering inputs (the unit registry lists it, so the CLI can state it there) is cleared by the same call, leaving one statement. A model_type change with no setting stated re-checks the setting the unit holds against the new model. Refused by name before anything is written: the setting stated twice with different values, whatever the session rule refuses, and a held setting the new model type cannot take. delete_unit drops what the session stored for the unit id"
+
+def _update_unit_with_extensions(session_id: str, unit_id: str, updates: Dict[str, Any], nitrification_extensions: Any) -> Dict[str, Any]:
+    """NITRIFICATION_EXTENSIONS_UPDATE_RULE: apply ``updates`` to the unit and store its own nitrification
+    extensions setting, every check made before the first write. Raises ValueError naming a refusal."""
+    updates = dict(updates)
+    setting, stated = (nitrification_extensions, nitrification_extensions is not None)
+    inputs_update = updates.get('engineering_inputs')
+    if isinstance(inputs_update, dict) and NITRIFICATION_EXTENSIONS_KEY in inputs_update:
+        inputs_update = dict(inputs_update)
+        inside = inputs_update.pop(NITRIFICATION_EXTENSIONS_KEY)
+        if stated and inside != setting:
+            return public_error(f"nitrification_extensions is stated twice for unit '{unit_id}' with different values: {setting!r} as the argument and {inside!r} in engineering_inputs", code='ENGINEERING_INPUT_INVALID', session_id=session_id, unit_id=unit_id)
+        setting, stated = (inside, True)
+        updates['engineering_inputs'] = inputs_update
+    session = session_manager.get_session(session_id)
+    unit_cfg = session.units.get(unit_id)
+    if unit_cfg is None:
+        raise ValueError(f"Unit '{unit_id}' not found in session")
+    new_model = updates.get('model_type') or unit_cfg.model_type or session.primary_model_type
+    on_inputs = (unit_cfg.engineering_inputs or {}).get(NITRIFICATION_EXTENSIONS_KEY)
+    checked = None
+    if stated:
+        if setting is not None:
+            checked = checked_nitrification_extensions(setting, new_model, unit_type=unit_cfg.unit_type)
+        if on_inputs is not None:
+            updates['engineering_inputs'] = {**(updates.get('engineering_inputs') or {}), NITRIFICATION_EXTENSIONS_KEY: None}
+    elif 'model_type' in updates:
+        held = session_nitrification_extensions(session, unit_id)
+        for carried in (held[0] if held is not None and held[1] else None, on_inputs):
+            if carried is None:
+                continue
+            try:
+                checked_nitrification_extensions(carried, new_model, unit_type=unit_cfg.unit_type)
+            except ValueError as error:
+                raise ValueError(f"unit '{unit_id}' holds its own nitrification_extensions={carried!r}, which its new model type {new_model!r} cannot take: {error}. State the setting for the new model in this call, or null inside engineering_inputs to drop it") from None
+    setting_only = stated and (not updates)
+    if setting_only:
+        updates = {'engineering_inputs': {}}
+    result = session_manager.update_unit(session_id, unit_id, updates)
+    if stated:
+        set_session_nitrification_extensions(session_id, checked, unit_id=unit_id, session_manager=session_manager)
+        fields = [] if setting_only else list(result.get('updated_fields') or [])
+        result['updated_fields'] = [*fields, NITRIFICATION_EXTENSIONS_KEY]
+    return result
 
 @mcp.tool()
-async def update_unit(session_id: str, unit_id: str, inputs: Optional[List[str]]=None, outputs: Optional[List[str]]=None, model_type: Optional[str]=None, engineering_profile: Optional[str]=None, engineering_inputs: Optional[Dict[str, Any]]=None) -> Dict[str, Any]:
+async def update_unit(session_id: str, unit_id: str, inputs: Optional[List[str]]=None, outputs: Optional[List[str]]=None, model_type: Optional[str]=None, engineering_profile: Optional[str]=None, engineering_inputs: Optional[Dict[str, Any]]=None, nitrification_extensions: Optional[Union[str, Dict[str, Any]]]=None) -> Dict[str, Any]:
     """
     Update a unit in the flowsheet session (patch-style).
 
@@ -1967,6 +2012,10 @@ async def update_unit(session_id: str, unit_id: str, inputs: Optional[List[str]]
         model_type: Optional new effective model override
         engineering_profile: Optional new public engineering profile
         engineering_inputs: Optional engineering-input updates to merge
+        nitrification_extensions: This reactor's own nitrification extensions setting ("house", "upstream" or
+            {extension name: true/false}; CSTR, CompletelyMixedMBR and SBR on mASM2d, mASM2d2N or mASM2d2N_N2O),
+            in place of the session's. Also read from engineering_inputs["nitrification_extensions"], where
+            null drops the unit's own setting (the session's then governs). Omitted: unchanged.
 
     Returns:
         Dict with unit_id, updated fields, and session status
@@ -1990,9 +2039,9 @@ async def update_unit(session_id: str, unit_id: str, inputs: Optional[List[str]]
             updates['engineering_profile'] = engineering_profile
         if engineering_inputs is not None:
             updates['engineering_inputs'] = engineering_inputs
-        if not updates:
+        if not updates and nitrification_extensions is None:
             return public_error('No updates provided', code='INVALID_INPUT', session_id=session_id, unit_id=unit_id)
-        return session_manager.update_unit(session_id, unit_id, updates)
+        return _update_unit_with_extensions(session_id, unit_id, updates, nitrification_extensions)
     except ValueError as e:
         return public_error(e, code='INVALID_INPUT', session_id=session_id, unit_id=unit_id)
     except Exception as e:
@@ -2000,18 +2049,24 @@ async def update_unit(session_id: str, unit_id: str, inputs: Optional[List[str]]
         return public_error(e, code='UNIT_UPDATE_FAILED', session_id=session_id, unit_id=unit_id)
 
 @mcp.tool()
-async def set_unit_engineering_inputs(session_id: str, unit_id: str, engineering_inputs: Dict[str, Any], engineering_profile: Optional[str]=None) -> Dict[str, Any]:
+async def set_unit_engineering_inputs(session_id: str, unit_id: str, engineering_inputs: Dict[str, Any], engineering_profile: Optional[str]=None, nitrification_extensions: Optional[Union[str, Dict[str, Any]]]=None) -> Dict[str, Any]:
     """
     Set process-engineering inputs for a unit.
 
     This is the default public sizing/operating-specification action for units
     after creation.
+
+    ``nitrification_extensions`` ("house", "upstream" or {extension name:
+    true/false}) is the reactor's own nitrification extensions setting, as
+    update_unit takes it; it is also read from
+    engineering_inputs["nitrification_extensions"], where null drops the
+    unit's own setting.
     """
     try:
         updates: Dict[str, Any] = {'engineering_inputs': engineering_inputs}
         if engineering_profile is not None:
             updates['engineering_profile'] = engineering_profile
-        return session_manager.update_unit(session_id, unit_id, updates)
+        return _update_unit_with_extensions(session_id, unit_id, updates, nitrification_extensions)
     except ValueError as e:
         return public_error(e, code='INVALID_INPUT', session_id=session_id, unit_id=unit_id)
     except Exception as e:
@@ -2063,7 +2118,9 @@ async def delete_unit(session_id: str, unit_id: str) -> Dict[str, Any]:
         >>> await delete_unit(session_id="abc123", unit_id="SP")
     """
     try:
-        return session_manager.delete_unit(session_id, unit_id)
+        result = session_manager.delete_unit(session_id, unit_id)
+        set_session_nitrification_extensions(session_id, None, unit_id=unit_id, session_manager=session_manager)
+        return result
     except ValueError as e:
         return public_error(e, code='INVALID_INPUT', session_id=session_id, unit_id=unit_id)
     except Exception as e:
