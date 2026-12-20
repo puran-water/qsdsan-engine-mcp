@@ -32,7 +32,7 @@ import shutil
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Dict, Any, Optional, List
+from typing import Dict, Any, Optional, List, Union
 from qsdsan_engine_mcp.utils.timeseries_sampling import SamplingFactor, PointLimit, validate_sampling_controls, bounded_stride
 from fastmcp import FastMCP
 from qsdsan_engine_mcp.core.runtime_compat import apply_runtime_compat
@@ -56,7 +56,7 @@ from qsdsan_engine_mcp.utils.flowsheet_refs import compute_effective_model as co
 from qsdsan_engine_mcp.utils.srt_preflight import format_missing_biomass_seed_error, session_has_biomass_seed
 from qsdsan_engine_mcp.utils.simulation_seed_compiler import build_plan_from_simulation_seeds
 from qsdsan_engine_mcp.utils.stream_roles import derive_session_stream_roles, invert_stream_roles
-from qsdsan_engine_mcp.utils.session_startup import apply_session_startup
+from qsdsan_engine_mcp.utils.session_startup import NITRIFICATION_EXTENSIONS_KEY, apply_session_startup, checked_nitrification_extensions, set_session_nitrification_extensions
 from qsdsan_engine_mcp.utils.flowsheet_session import FlowsheetSession, FlowsheetSessionManager, StreamConfig, UnitConfig, ConnectionConfig
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
@@ -892,7 +892,7 @@ async def get_timeseries_data(job_id: str) -> Dict[str, Any]:
     return await job_manager.get_timeseries_data(job_id)
 
 @mcp.tool()
-async def create_flowsheet_session(model_type: str, session_id: Optional[str]=None) -> Dict[str, Any]:
+async def create_flowsheet_session(model_type: str, session_id: Optional[str]=None, nitrification_extensions: Optional[Union[str, Dict[str, Any]]]=None) -> Dict[str, Any]:
     """
     Create a new flowsheet construction session.
 
@@ -904,6 +904,10 @@ async def create_flowsheet_session(model_type: str, session_id: Optional[str]=No
     Args:
         model_type: Primary process model (e.g., "ASM2d", "mADM1")
         session_id: Optional custom session ID. Auto-generates if not provided.
+        nitrification_extensions: The house nitrification extensions every reactor of the session is built on
+            (mASM2d, mASM2d2N, mASM2d2N_N2O): "house" (the default), "upstream" (every switchable extension off,
+            for parity with the upstream library) or {extension name: true/false}. A unit's own setting
+            (create_unit) governs that unit.
 
     Returns:
         Dict with session_id, model_type, and available units for that model
@@ -915,9 +919,14 @@ async def create_flowsheet_session(model_type: str, session_id: Optional[str]=No
     """
     try:
         canonical_model = normalize_model_name(model_type)
+        extensions_setting = checked_nitrification_extensions(nitrification_extensions, canonical_model)
         session = session_manager.create_session(model_type=canonical_model, session_id=session_id)
         compatible_units = get_all_units(model_type=canonical_model)
-        return {'session_id': session.session_id, 'model_type': canonical_model, 'status': 'created', 'compatible_units': [u['unit_type'] for u in compatible_units], 'message': f"Session created. Add streams with create_stream('{session.session_id}', ...)"}
+        result = {'session_id': session.session_id, 'model_type': canonical_model, 'status': 'created', 'compatible_units': [u['unit_type'] for u in compatible_units], 'message': f"Session created. Add streams with create_stream('{session.session_id}', ...)"}
+        if extensions_setting is not None:
+            set_session_nitrification_extensions(session.session_id, extensions_setting, session_manager=session_manager)
+            result[NITRIFICATION_EXTENSIONS_KEY] = extensions_setting
+        return result
     except ValueError as e:
         return public_error(e, code='INVALID_INPUT', model_type=model_type, session_id=session_id)
     except Exception as e:
@@ -925,9 +934,9 @@ async def create_flowsheet_session(model_type: str, session_id: Optional[str]=No
         return public_error(e, code='SESSION_CREATE_FAILED', model_type=model_type, session_id=session_id)
 
 @mcp.tool()
-async def create_session(model_type: str, session_id: Optional[str]=None) -> Dict[str, Any]:
+async def create_session(model_type: str, session_id: Optional[str]=None, nitrification_extensions: Optional[Union[str, Dict[str, Any]]]=None) -> Dict[str, Any]:
     """Dynamic-session alias for create_flowsheet_session."""
-    return await create_flowsheet_session(model_type=model_type, session_id=session_id)
+    return await create_flowsheet_session(model_type=model_type, session_id=session_id, nitrification_extensions=nitrification_extensions)
 
 @mcp.tool()
 async def create_stream(session_id: str, stream_id: Optional[str]=None, flow_m3_d: Optional[float]=None, concentrations: Optional[Dict[str, float]]=None, temperature_K: Optional[float]=293.15, concentration_units: Optional[str]=None, stream_type: str='influent', model_type: Optional[str]=None, stream_state: Optional[Dict[str, Any]]=None) -> Dict[str, Any]:
@@ -1106,7 +1115,7 @@ def _get_model_for_input(session, ref) -> Optional[str]:
         return session.primary_model_type
 
 @mcp.tool()
-async def create_unit(session_id: str, unit_type: str, unit_id: str, inputs: List[str], outputs: Optional[List[str]]=None, model_type: Optional[str]=None, kinetic_model: Optional[str]=None, engineering_profile: str='default', engineering_inputs: Optional[Dict[str, Any]]=None, stream_topology: Optional[Dict[str, Any]]=None) -> Dict[str, Any]:
+async def create_unit(session_id: str, unit_type: str, unit_id: str, inputs: List[str], outputs: Optional[List[str]]=None, model_type: Optional[str]=None, kinetic_model: Optional[str]=None, engineering_profile: str='default', engineering_inputs: Optional[Dict[str, Any]]=None, stream_topology: Optional[Dict[str, Any]]=None, nitrification_extensions: Optional[Union[str, Dict[str, Any]]]=None) -> Dict[str, Any]:
     """
     Create a SanUnit in the flowsheet session.
 
@@ -1119,6 +1128,9 @@ async def create_unit(session_id: str, unit_type: str, unit_id: str, inputs: Lis
         model_type: Process model override (defaults to session's primary model)
         engineering_profile: Public engineering profile identifier
         engineering_inputs: Process-engineering inputs for sizing/operation assumptions
+        nitrification_extensions: This reactor's own nitrification extensions setting ("house", "upstream" or
+            {extension name: true/false}; CSTR, CompletelyMixedMBR and SBR on mASM2d, mASM2d2N or mASM2d2N_N2O),
+            in place of the session's. Also read from engineering_inputs["nitrification_extensions"].
 
     Returns:
         Dict with unit_id, validation status, and port info
@@ -1141,6 +1153,14 @@ async def create_unit(session_id: str, unit_type: str, unit_id: str, inputs: Lis
         support_error = get_public_support_error(unit_type)
         if support_error:
             return public_error(support_error, code='UNIT_NOT_PUBLICLY_SUPPORTED', unit_type=unit_type)
+        unit_extensions = nitrification_extensions
+        if isinstance(engineering_inputs, dict) and NITRIFICATION_EXTENSIONS_KEY in engineering_inputs:
+            engineering_inputs = dict(engineering_inputs)
+            inside = engineering_inputs.pop(NITRIFICATION_EXTENSIONS_KEY)
+            if unit_extensions is not None and inside is not None and (inside != unit_extensions):
+                return public_error(f"nitrification_extensions is stated twice for unit '{unit_id}' with different values: {unit_extensions!r} as the argument and {inside!r} in engineering_inputs", code='ENGINEERING_INPUT_INVALID', unit_type=unit_type)
+            if unit_extensions is None:
+                unit_extensions = inside
         compiled_inputs = compile_unit_engineering_inputs(unit_type, engineering_inputs)
         if compiled_inputs['errors']:
             return public_error('Engineering input validation failed', code='ENGINEERING_INPUT_INVALID', errors=compiled_inputs['errors'], unit_type=unit_type)
@@ -1178,8 +1198,12 @@ async def create_unit(session_id: str, unit_type: str, unit_id: str, inputs: Lis
                         return public_error(f"Invalid input '{port_str}': input port notation (e.g., '1-M1') cannot be used as an input source. Use output notation (e.g., 'M1-0') or stream ID instead.", code='INVALID_PORT_NOTATION', input=port_str)
                 except ValueError as parse_error:
                     return public_error(f"Invalid input notation '{port_str}': {parse_error}", code='INVALID_PORT_NOTATION', input=port_str)
+        unit_extensions = checked_nitrification_extensions(unit_extensions, effective_model, unit_type=unit_type)
         config = UnitConfig(unit_id=unit_id, unit_type=unit_type, params=compiled_inputs['params'], inputs=inputs, outputs=outputs, model_type=effective_model, engineering_profile=engineering_profile, engineering_inputs=engineering_inputs or {}, aux_config=compiled_inputs['aux_config'], source_spec=compiled_inputs['source_spec'])
         result = session_manager.add_unit(session_id, config)
+        set_session_nitrification_extensions(session_id, unit_extensions, unit_id=unit_id, session_manager=session_manager)
+        if unit_extensions is not None:
+            result[NITRIFICATION_EXTENSIONS_KEY] = unit_extensions
         all_warnings = compiled_inputs['warnings'] + input_warnings + zone_warnings + auto_insert_warnings
         if all_warnings:
             result['warnings'] = all_warnings
@@ -1281,7 +1305,7 @@ async def generate_session_inoculum(session_id: str, influent_basis: Optional[Di
         return public_error(e, code='INOCULUM_CREATE_FAILED', session_id=session_id)
 
 @mcp.tool()
-async def build_from_simulation_seeds(simulation_seeds: List[Dict[str, Any]], bfd_edges: Optional[List[Dict[str, Any]]]=None, session_id: Optional[str]=None, model_type: Optional[str]=None, external_streams: Optional[Dict[str, Dict[str, Any]]]=None, project_ref: Optional[str]=None) -> Dict[str, Any]:
+async def build_from_simulation_seeds(simulation_seeds: List[Dict[str, Any]], bfd_edges: Optional[List[Dict[str, Any]]]=None, session_id: Optional[str]=None, model_type: Optional[str]=None, external_streams: Optional[Dict[str, Dict[str, Any]]]=None, project_ref: Optional[str]=None, nitrification_extensions: Optional[Union[str, Dict[str, Any]]]=None) -> Dict[str, Any]:
     """
     Create a flowsheet session directly from shared ``SimulationSeed`` payloads.
 
@@ -1290,10 +1314,14 @@ async def build_from_simulation_seeds(simulation_seeds: List[Dict[str, Any]], bf
     seed, instantiates each unit with canonical output stream IDs, and persists
     semantic stream-role tags on the session for downstream SRT and convergence
     lookup.
+
+    ``nitrification_extensions`` ("house", the default; "upstream"; or
+    {extension name: true/false}) is the session's nitrification extensions
+    setting, as create_flowsheet_session takes it.
     """
     try:
         plan = build_plan_from_simulation_seeds(simulation_seeds, bfd_edges=bfd_edges, model_type=model_type)
-        session_result = await create_flowsheet_session(model_type=plan.primary_model_type, session_id=session_id)
+        session_result = await create_flowsheet_session(model_type=plan.primary_model_type, session_id=session_id, nitrification_extensions=nitrification_extensions)
         if 'code' in session_result:
             return session_result
         compiled_session_id = session_result['session_id']
@@ -1325,7 +1353,7 @@ async def build_from_simulation_seeds(simulation_seeds: List[Dict[str, Any]], bf
             connection_manifest.append({'from': connection.from_port, 'to': connection.to_port, 'stream_id': connection.stream_id})
         session_summary = session_manager.get_session_summary(compiled_session_id)
         role_map = session_summary.get('stream_roles', {})
-        return {'session_id': compiled_session_id, 'status': 'created', 'model_type': plan.primary_model_type, 'created_units': unit_manifest, 'external_streams': [{'source_name': external.source_name, 'stream_id': external.stream_id, 'roles': external.roles, 'model_type': external.model_type} for external in plan.external_streams], 'connections': connection_manifest, 'recycle_stream_ids': plan.recycle_stream_ids, 'role_map': role_map, 'roles_by_name': invert_stream_roles(role_map), 'warnings': warnings, 'message': f'Session created from {len(unit_manifest)} simulation seeds. Run generate_session_inoculum() next, then build_system().'}
+        return {'session_id': compiled_session_id, 'status': 'created', 'model_type': plan.primary_model_type, 'created_units': unit_manifest, 'external_streams': [{'source_name': external.source_name, 'stream_id': external.stream_id, 'roles': external.roles, 'model_type': external.model_type} for external in plan.external_streams], 'connections': connection_manifest, 'recycle_stream_ids': plan.recycle_stream_ids, 'role_map': role_map, 'roles_by_name': invert_stream_roles(role_map), 'warnings': warnings, **({NITRIFICATION_EXTENSIONS_KEY: session_result[NITRIFICATION_EXTENSIONS_KEY]} if NITRIFICATION_EXTENSIONS_KEY in session_result else {}), 'message': f'Session created from {len(unit_manifest)} simulation seeds. Run generate_session_inoculum() next, then build_system().'}
     except ValueError as e:
         return public_error(e, code='INVALID_INPUT', session_id=session_id)
     except Exception as e:
@@ -1388,9 +1416,9 @@ async def build_system(session_id: str, system_id: str, unit_order: Optional[Lis
             return public_error(compile_error, code='SYSTEM_COMPILE_FAILED', session_id=session_id, warnings=warnings)
         session_manager.update_session_status(session_id, 'compiled')
         build_config = {'system_id': system_id, 'unit_order': build_info.unit_order, 'recycle_streams': list(recycles), 'status': 'compiled'}
-        build_result = {'system_id': build_info.system_id, 'unit_order': build_info.unit_order, 'recycle_streams': list(recycles), 'recycle_edges': build_info.recycle_edges, 'streams_created': build_info.streams_created, 'units_created': build_info.units_created, 'build_warnings': build_info.warnings}
+        build_result = {'system_id': build_info.system_id, 'unit_order': build_info.unit_order, 'recycle_streams': list(recycles), 'recycle_edges': build_info.recycle_edges, 'streams_created': build_info.streams_created, 'units_created': build_info.units_created, 'build_warnings': build_info.warnings, 'process_models': build_info.process_models}
         session_manager.save_build_metadata(session_id, build_config=build_config, build_result=build_result)
-        return {'session_id': session_id, 'system_id': system_id, 'status': 'compiled', 'unit_order': build_info.unit_order, 'recycle_streams': list(recycles), 'recycle_edges': build_info.recycle_edges, 'streams_created': build_info.streams_created, 'units_created': build_info.units_created, 'warnings': warnings + build_info.warnings, 'errors': [], 'auto_detected_recycles': auto_detected_recycles, 'message': f"System compiled successfully. Use simulate_built_system(session_id='{session_id}', ...) to simulate."}
+        return {'session_id': session_id, 'system_id': system_id, 'status': 'compiled', 'unit_order': build_info.unit_order, 'recycle_streams': list(recycles), 'recycle_edges': build_info.recycle_edges, 'streams_created': build_info.streams_created, 'units_created': build_info.units_created, 'process_models': build_info.process_models, 'warnings': warnings + build_info.warnings, 'errors': [], 'auto_detected_recycles': auto_detected_recycles, 'message': f"System compiled successfully. Use simulate_built_system(session_id='{session_id}', ...) to simulate."}
     except ValueError as e:
         return public_error(e, code='INVALID_INPUT', session_id=session_id, system_id=system_id)
     except Exception as e:

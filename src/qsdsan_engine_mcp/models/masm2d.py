@@ -76,6 +76,8 @@ from qsdsan import Processes as _Processes, CompiledProcesses as _CompiledProces
 from math import exp as _exp
 from math import isfinite as _isfinite
 from collections.abc import Mapping as _Mapping
+from importlib import import_module as _import_module
+from inspect import signature as _signature
 from qsdsan.process_models import Monod as _Monod, ion_speciation as _ion_speciation
 from qsdsan.process_models._asm2d import acid_base_rxn as _acid_base_rxn
 from qsdsan.utils import ospath as _ospath, data_path as _qs_data_path, load_data as _load_data
@@ -339,7 +341,57 @@ def _checked_rates(rates, names, what):
 
 def _nitrifier_rates_record(model, *, from_basis=(), stated=(), source, at=None):
     params = model.rate_function._params
-    return {'rates_per_d': {name: float(params[name]) for name in type(model)._nitrifier_rate_params}, 'from_basis': sorted(from_basis), 'stated': sorted(stated), 'source': source, 'basis_at': dict(at) if at is not None else None}
+    held = model.__dict__.get('nitrification_extensions') or {}
+    return {'rates_per_d': {name: float(params[name]) for name in type(model)._nitrifier_rate_params}, 'from_basis': sorted(from_basis), 'stated': sorted(stated), 'source': source, 'basis_at': dict(at) if at is not None else None, 'nitrification_extensions': {'setting': held.get('setting', 'house'), 'off': list(held.get('off') or ())}}
+NITRIFICATION_EXTENSIONS_RULE = "nitrification_extensions on a two-step model constructor is 'house' (the default: every extension as its arguments state it, nothing written), 'upstream' or {extension name: bool}, read from the one registry engineering_utils.heuristics.nitrification.extensions (its NITRIFICATION_EXTENSIONS_RULE states what each value does and what is refused by name). What the setting writes replaces the constructor's values before the model is used; the setting, the extensions it switched off, the values it took from upstream and each extension's state are left on the model as nitrification_extensions and echoed in its nitrifier_rates record. A model built with the equilibrium constants switched off keeps them through set_temperature; one built with the temperature basis switched off refuses a basis in set_nitrifier_rates; one built with the live pH solve switched off refuses it in set_pH_ctrl (a held pH is still taken). Where the registry is not installed only 'house' builds"
+_EQUILIBRIUM_AT_TEMPERATURE = 'equilibrium_constants_at_temperature'
+_RATES_AT_TEMPERATURE = 'nitrifier_rates_at_temperature'
+_ABOVE_OPTIMUM = 'above_optimum_growth'
+_LIVE_PH_SOLVE = 'live_ph_solve'
+_OXIDISED_N_GROWTH_SOURCE = 'oxidised_n_growth_source'
+
+class NitrificationExtensionsRefused(ValueError):
+    """A nitrification_extensions setting a model cannot take; the message names it (NITRIFICATION_EXTENSIONS_RULE)."""
+
+def nitrification_extensions_registry():
+    """The house registry module, or None where it is not installed (the published engine package)."""
+    try:
+        return _import_module('puran_mcp_support.engineering.heuristics.nitrification.extensions')
+    except ModuleNotFoundError as error:
+        name = error.name or ''
+        if name != 'engineering_utils' and (not name.startswith('puran_mcp_support.engineering.')):
+            raise
+        return None
+
+def nitrification_extensions_plan(setting, model_type, cls, given):
+    """NITRIFICATION_EXTENSIONS_RULE: what ``setting`` writes on a ``model_type`` model of class ``cls`` built with
+    the constructor values ``given``, as (the constructor parameters to replace, the record the model keeps)."""
+    registry = nitrification_extensions_registry()
+    if registry is None:
+        if setting is None or (isinstance(setting, (str, _Mapping)) and (setting == 'house' or setting == {})):
+            return ({}, {'setting': 'house', 'stated': 'house', 'model_type': model_type, 'off': [], 'constants': {}, 'extensions': None, 'registry': None})
+        raise NitrificationExtensionsRefused(f'{model_type}: nitrification_extensions={setting!r} needs the house registry engineering_utils.heuristics.nitrification.extensions, which is not installed here ({NITRIFICATION_EXTENSIONS_RULE})')
+    defaults = {name: parameter.default for name, parameter in _signature(cls.__new__).parameters.items() if parameter.default is not parameter.empty}
+    try:
+        planned = registry.plan(setting, model_type, given, defaults)
+    except registry.NitrificationExtensionsRefused as error:
+        raise NitrificationExtensionsRefused(f'{model_type}: {error}') from None
+    record = {key: planned[key] for key in ('setting', 'stated', 'model_type', 'off', 'constants', 'extensions')}
+    record['registry'] = registry.__name__
+    return (planned['overrides'], record)
+
+def _constructed_rates_source(model, text):
+    """The source of a constructor's nitrifier_rates record: ``text``, then each rate the model's
+    nitrification_extensions setting set and from what (nothing added on 'house')."""
+    constants = (model.__dict__.get('nitrification_extensions') or {}).get('constants') or {}
+    written = [f'{name} {constants[name]['from']}' for name in type(model)._nitrifier_rate_params if str((constants.get(name) or {}).get('from', '')).startswith('upstream')]
+    if not written:
+        return text
+    return f'{text}; set by nitrification_extensions: {', '.join(written)}'
+
+def nitrification_extension_off(model, name):
+    """Whether the model was built with the extension ``name`` switched off by its nitrification_extensions setting."""
+    return name in ((model.__dict__.get('nitrification_extensions') or {}).get('off') or ())
 
 def set_nitrifier_rates(model, basis=None, *, stated=None, source, at=None):
     """NITRIFIER_RATES_RULE: write a two-step model's nitrifier growth and decay rates in place and record them.
@@ -359,6 +411,8 @@ def set_nitrifier_rates(model, basis=None, *, stated=None, source, at=None):
         raise NitrifierRatesRefused(f'what the basis was evaluated at must be a mapping, got {at!r}')
     stated = _checked_rates(stated, names, 'stated nitrifier rates')
     values = {}
+    if basis is not None and nitrification_extension_off(model, _RATES_AT_TEMPERATURE):
+        raise NitrifierRatesRefused(f'{type(model).__name__} was built with {_RATES_AT_TEMPERATURE} switched off (nitrification_extensions {model.__dict__['nitrification_extensions']['stated']!r}), so it takes no temperature basis; its growth and decay stay as constructed ({NITRIFICATION_EXTENSIONS_RULE})')
     if basis is not None:
         basis = _checked_rates(basis, NITRIFIER_BASIS_NAMES, 'the nitrifier temperature basis')
         missing = [name for name in NITRIFIER_BASIS_NAMES if name not in basis]
@@ -395,7 +449,12 @@ class ModifiedASM2d(_CompiledProcesses):
         """NITRIFIER_RATES_RULE: the temperature basis's rates as this model's parameters (taken as given)."""
         return {name: basis[name] for name in self._nitrifier_rate_params}
 
-    def __new__(cls, components=None, path=None, electron_acceptor_dependent_decay=True, pH_ctrl=None, f_SI=0.0, Y_H=0.625, Y_PAO=0.625, Y_PO4=0.4, Y_PHA=0.2, Y_AOB=0.18, Y_NOB=0.06, f_XI_H=0.1, f_XI_PAO=0.1, f_XI_AUT=0.1, k_h=3.0, mu_H=6.0, mu_PAO=1.0, mu_AOB=0.9, mu_NOB=0.65, q_fe=3.0, q_PHA=3.0, q_PP=1.5, b_H=0.4, b_PAO=0.2, b_PP=0.2, b_PHA=0.2, b_AOB=0.15, b_NOB=0.22, eta_NO3=0.6, eta_fe=0.4, eta_NO3_H=0.8, eta_NO2_H=0.8, eta_NO3_PAO=0.6, eta_NO2_PAO=0.6, eta_NO3_Hl=0.5, eta_NO3_PAOl=0.33, eta_NO3_PPl=0.33, eta_NO3_PHAl=0.33, eta_NO3_AUTl=0.33, K_O2=0.2, K_O2_H=0.2, K_O2_PAO=0.2, K_O2_AOB=0.8, K_O2_NOB=0.8, K_NO3=0.5, K_NO3_H=0.5, K_NO2_H=0.5, K_NO3_PAO=0.5, K_NO2_PAO=0.5, K_NO3_AUT=0.5, K_X=0.1, K_F=4.0, K_fe=4.0, K_A_H=4.0, K_A_PAO=4.0, K_NH4_H=0.05, K_NH4_PAO=0.05, K_NH4_AOB=0.14, K_NO2_NOB=0.28, K_P_H=0.01, K_P_PAO=0.01, K_P_AUT=0.01, K_P_S=0.2, K_PP=0.01, K_MAX=0.34, K_IPP=0.02, K_PHA=0.01, KI_FA_AOB=100.0, KI_FA_NOB=0.5, KI_FNA_AOB=0.5, KI_FNA_NOB=0.026, K_HCO3_AOB=0.0, n_HCO3_AOB=1.0, ic_basis=None, ic_sigmoid_a=0.0, ic_sigmoid_k=1.0, pH_min_AOB=None, K_pH_AOB=2.3, k_mmp=(8.4, 240, 1.0, 72, 1.0, 1e-05, 1e-05), pKsp=(8.45, 13.5, 5.7, 29.1, 7.4, 18.2, 26.4), K_dis=(1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0), K_AlOH=0.001, K_FeOH=0.001, pKa=(14, 9.25, 6.37, 10.32, 2.12, 7.21, 12.32, 4.76), pKa_hno2=3.25, T_op_K=None, growth_n_source=_NOX.NH4_THEN_NOX, k_nox_n_source_mg_n_l=None, **kwargs):
+    def __new__(cls, components=None, path=None, electron_acceptor_dependent_decay=True, pH_ctrl=None, f_SI=0.0, Y_H=0.625, Y_PAO=0.625, Y_PO4=0.4, Y_PHA=0.2, Y_AOB=0.18, Y_NOB=0.06, f_XI_H=0.1, f_XI_PAO=0.1, f_XI_AUT=0.1, k_h=3.0, mu_H=6.0, mu_PAO=1.0, mu_AOB=0.9, mu_NOB=0.65, q_fe=3.0, q_PHA=3.0, q_PP=1.5, b_H=0.4, b_PAO=0.2, b_PP=0.2, b_PHA=0.2, b_AOB=0.15, b_NOB=0.22, eta_NO3=0.6, eta_fe=0.4, eta_NO3_H=0.8, eta_NO2_H=0.8, eta_NO3_PAO=0.6, eta_NO2_PAO=0.6, eta_NO3_Hl=0.5, eta_NO3_PAOl=0.33, eta_NO3_PPl=0.33, eta_NO3_PHAl=0.33, eta_NO3_AUTl=0.33, K_O2=0.2, K_O2_H=0.2, K_O2_PAO=0.2, K_O2_AOB=0.8, K_O2_NOB=0.8, K_NO3=0.5, K_NO3_H=0.5, K_NO2_H=0.5, K_NO3_PAO=0.5, K_NO2_PAO=0.5, K_NO3_AUT=0.5, K_X=0.1, K_F=4.0, K_fe=4.0, K_A_H=4.0, K_A_PAO=4.0, K_NH4_H=0.05, K_NH4_PAO=0.05, K_NH4_AOB=0.14, K_NO2_NOB=0.28, K_P_H=0.01, K_P_PAO=0.01, K_P_AUT=0.01, K_P_S=0.2, K_PP=0.01, K_MAX=0.34, K_IPP=0.02, K_PHA=0.01, KI_FA_AOB=100.0, KI_FA_NOB=0.5, KI_FNA_AOB=0.5, KI_FNA_NOB=0.026, K_HCO3_AOB=0.0, n_HCO3_AOB=1.0, ic_basis=None, ic_sigmoid_a=0.0, ic_sigmoid_k=1.0, pH_min_AOB=None, K_pH_AOB=2.3, k_mmp=(8.4, 240, 1.0, 72, 1.0, 1e-05, 1e-05), pKsp=(8.45, 13.5, 5.7, 29.1, 7.4, 18.2, 26.4), K_dis=(1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0), K_AlOH=0.001, K_FeOH=0.001, pKa=(14, 9.25, 6.37, 10.32, 2.12, 7.21, 12.32, 4.76), pKa_hno2=3.25, T_op_K=None, growth_n_source=_NOX.NH4_THEN_NOX, k_nox_n_source_mg_n_l=None, nitrification_extensions='house', **kwargs):
+        _ext_overrides, _ext_record = nitrification_extensions_plan(nitrification_extensions, 'mASM2d2N', cls, dict(locals()))
+        T_op_K = _ext_overrides.get('T_op_K', T_op_K)
+        pH_ctrl = _ext_overrides.get('pH_ctrl', pH_ctrl)
+        growth_n_source = _ext_overrides.get('growth_n_source', growth_n_source)
+        k_nox_n_source_mg_n_l = _ext_overrides.get('k_nox_n_source_mg_n_l', k_nox_n_source_mg_n_l)
         if T_op_K is not None:
             from math import log
             _T = float(T_op_K)
@@ -456,9 +515,14 @@ class ModifiedASM2d(_CompiledProcesses):
         self._bind_rate(edecay, h)
         Ka = _np.array([10 ** (-p) for p in pKa])
         self.rate_function._params = dict(k_h=k_h, mu_H=mu_H, mu_PAO=mu_PAO, mu_AOB=mu_AOB, mu_NOB=mu_NOB, q_fe=q_fe, q_PHA=q_PHA, q_PP=q_PP, b_H=b_H, b_PAO=b_PAO, b_PP=b_PP, b_PHA=b_PHA, b_AOB=b_AOB, b_NOB=b_NOB, eta_NO3=eta_NO3, eta_fe=eta_fe, eta_NO3_H=eta_NO3_H, eta_NO2_H=eta_NO2_H, eta_NO3_PAO=eta_NO3_PAO, eta_NO2_PAO=eta_NO2_PAO, eta_NO3_Hl=eta_NO3_Hl, eta_NO3_PAOl=eta_NO3_PAOl, eta_NO3_PPl=eta_NO3_PPl, eta_NO3_PHAl=eta_NO3_PHAl, eta_NO3_AUTl=eta_NO3_AUTl, K_O2=K_O2, K_O2_H=K_O2_H, K_O2_PAO=K_O2_PAO, K_O2_AOB=K_O2_AOB, K_O2_NOB=K_O2_NOB, K_NO3=K_NO3, K_NO3_H=K_NO3_H, K_NO2_H=K_NO2_H, K_NO3_PAO=K_NO3_PAO, K_NO2_PAO=K_NO2_PAO, K_NO3_AUT=K_NO3_AUT, K_X=K_X, K_F=K_F, K_fe=K_fe, K_A_H=K_A_H, K_A_PAO=K_A_PAO, K_NH4_H=K_NH4_H, K_NH4_PAO=K_NH4_PAO, K_NH4_AOB=K_NH4_AOB, K_NO2_NOB=K_NO2_NOB, K_P_H=K_P_H, K_P_PAO=K_P_PAO, K_P_AUT=K_P_AUT, K_P_S=K_P_S, K_PP=K_PP, K_MAX=K_MAX, K_IPP=K_IPP, K_PHA=K_PHA, KI_FA_AOB=KI_FA_AOB, KI_FA_NOB=KI_FA_NOB, KI_FNA_AOB=KI_FNA_AOB, KI_FNA_NOB=KI_FNA_NOB, K_HCO3_AOB=K_HCO3_AOB, n_HCO3_AOB=n_HCO3_AOB, ic_basis=ic_basis, ic_sigmoid_a=ic_sigmoid_a, ic_sigmoid_k=ic_sigmoid_k, pH_min_AOB=pH_min_AOB, K_pH_AOB=K_pH_AOB, k_mmp=_np.array(k_mmp), Ksp=Ksp_mass, K_dis=_np.array(K_dis), K_AlOH=K_AlOH, K_FeOH=K_FeOH, Ka=Ka, Ka_hno2=10 ** (-pKa_hno2), cmps=cmps)
+        _held = self.rate_function._params
+        _held.update({name: value for name, value in _ext_overrides.items() if name in _held})
+        dct['nitrification_extensions'] = _ext_record
         dct['growth_n_source'] = _NOX.growth_n_source_record(plan, k_nox_n_source_mg_n_l, self.rate_function._params)
+        if 'growth_n_source' in _ext_overrides:
+            dct['growth_n_source']['source'] = f'nitrification_extensions {_ext_record['stated']!r}: {_OXIDISED_N_GROWTH_SOURCE} switched off'
         dct['solve_pH'] = solve_pH_2n
-        dct['nitrifier_rates'] = _nitrifier_rates_record(self, source="constructor arguments (the model's 20 C defaults unless the caller stated them)")
+        dct['nitrifier_rates'] = _nitrifier_rates_record(self, source=_constructed_rates_source(self, "constructor arguments (the model's 20 C defaults unless the caller stated them)"))
         dct['K_Henry'] = [K * mol_to_mass[cmps.index(i)] * 1000 for K, i in zip(cls.K_Henry, cls.gas_IDs)]
         dct['H_cc'] = [1.0 / (K * _R_L_ATM * 298.15) for K in cls.K_Henry_molar_298]
         return self
@@ -516,6 +580,8 @@ class ModifiedASM2d(_CompiledProcesses):
            re-attaching them leaves an empty parameter dict, and the next rate
            evaluation dies with ``KeyError: 'cmps'``. Capture and restore them.
         """
+        if not pH and nitrification_extension_off(self, _LIVE_PH_SOLVE):
+            raise NitrificationExtensionsRefused(f'{type(self).__name__} was built with {_LIVE_PH_SOLVE} switched off (nitrification_extensions {self.__dict__['nitrification_extensions']['stated']!r}), so it holds pH at a stated value and takes no live pH solve ({NITRIFICATION_EXTENSIONS_RULE})')
         params = getattr(self.rate_function, '_params', None)
         self.__dict__['pH_ctrl'] = pH
         h = 10 ** (-pH) if pH else None
@@ -556,6 +622,8 @@ class ModifiedASM2d(_CompiledProcesses):
     def set_temperature(self, T_op_K):
         """Re-derive every temperature-dependent equilibrium constant in place."""
         from math import exp, log
+        if nitrification_extension_off(self, _EQUILIBRIUM_AT_TEMPERATURE):
+            return self
         _T = float(T_op_K)
         _T25 = 298.15
         params = self.rate_function._params
