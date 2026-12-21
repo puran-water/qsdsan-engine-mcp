@@ -643,7 +643,6 @@ def _collect_engine_boundary_snapshots(*, session: FlowsheetSession, results: di
                 seen_pairs.add(pair)
                 _append_snapshot({'stream_id': stream_id, 'upstream_unit_tag': unit_id, 'downstream_unit_tag': downstream_tag, 'flow_m3_d': _coerce_float(stream_state.get('flow_m3_d')), 'temperature_k': _coerce_float(stream_state.get('temperature_K') or stream_state.get('temperature_k')), 'components': _stream_snapshot_components(stream_state, analyzed=analyzed if isinstance(analyzed, dict) else None), 'status_code': 'completed', 'scope_refs': {'project_ref': project_ref, 'plant_slug': plant_slug, 'engine': engine, 'model_run_id': model_run_id}})
     return snapshots
-job_manager.register_completion_callback(_persist_job_on_completion)
 session_manager = FlowsheetSessionManager(QSDSAN_STORAGE_DIR)
 
 @mcp.tool()
@@ -812,37 +811,11 @@ async def convert_state(state: Dict[str, Any], from_model: str, to_model: str) -
         with open(job_dir / 'input_state.json', 'w') as f:
             json.dump(state_data, f, indent=2)
         python_exe = get_python_executable()
-        cmd = [python_exe, 'qsdsan_engine_mcp.cli.py', 'convert', '--input', str(job_dir / 'input_state.json'), '--output', str(job_dir / 'output_state.json'), '--from-model', from_mt.value, '--to-model', to_mt.value]
+        cmd = [python_exe, '-m', 'qsdsan_engine_mcp.job_cli', 'convert', '--input', str(job_dir / 'input_state.json'), '--output', str(job_dir / 'output_state.json'), '--from-model', from_mt.value, '--to-model', to_mt.value]
         cwd = str(Path(__file__).parent.absolute())
         job = await job_manager.execute(cmd=cmd, cwd=cwd, job_id=job_id, what='convert_state', start_checked=True)
         if job['status'] == 'refused':
             return job['refusal']
-        return {'job_id': job['id'], 'status': job['status'], 'conversion': f'{from_mt.value} -> {to_mt.value}', 'conversion_method': 'junction', 'message': f"Conversion started. Use get_job_status('{job['id']}') to monitor."}
-    except Exception as e:
-        logger.error(f'convert_state failed: {e}', exc_info=True)
-        return public_error(e, code='INVALID_INPUT')
-    try:
-        from_mt = ModelType(normalize_model_name(from_model))
-        to_mt = ModelType(normalize_model_name(to_model))
-        stream_state = StreamState.model_validate(state)
-        if stream_state.model_type != from_mt.value:
-            return public_error('state.model_type must match from_model', code='MODEL_TYPE_MISMATCH', state_model_type=stream_state.model_type, from_model=from_mt.value)
-        state_data = stream_state.model_dump(mode='json')
-        if from_mt == to_mt:
-            return {'status': 'no_conversion_needed', 'message': f'Source and target model are both {from_mt.value}', 'state': stream_state.model_dump()}
-        supported_conversions = [(ModelType.ASM2D, ModelType.MADM1), (ModelType.MADM1, ModelType.ASM2D), (ModelType.MASM2D, ModelType.MADM1), (ModelType.MADM1, ModelType.MASM2D)]
-        if (from_mt, to_mt) not in supported_conversions:
-            return public_error(f'Conversion from {from_mt.value} to {to_mt.value} not supported', code='UNSUPPORTED_CONVERSION', supported=[f'{f.value} -> {t.value}' for f, t in supported_conversions])
-        import uuid
-        job_id = str(uuid.uuid4())[:8]
-        job_dir = _job_dir(job_id)
-        job_dir.mkdir(parents=True, exist_ok=True)
-        with open(job_dir / 'input_state.json', 'w') as f:
-            json.dump(state_data, f, indent=2)
-        python_exe = get_python_executable()
-        cmd = [python_exe, '-m', 'qsdsan_engine_mcp.job_cli', 'convert', '--input', str(job_dir / 'input_state.json'), '--output', str(job_dir / 'output_state.json'), '--from-model', from_mt.value, '--to-model', to_mt.value]
-        cwd = str(Path(__file__).parent.absolute())
-        job = await job_manager.execute(cmd=cmd, cwd=cwd, job_id=job_id)
         return {'job_id': job['id'], 'status': job['status'], 'conversion': f'{from_mt.value} -> {to_mt.value}', 'conversion_method': 'junction', 'message': f"Conversion started. Use get_job_status('{job['id']}') to monitor."}
     except Exception as e:
         logger.error(f'convert_state failed: {e}', exc_info=True)
@@ -1586,7 +1559,7 @@ async def seed_from_watertap_solution(session_id: str, watertap_payload: Optiona
         return public_error(e, code='WATERTAP_SEED_FAILED', session_id=session_id, path=watertap_payload_path)
 
 @mcp.tool()
-async def simulate_built_system(session_id: Optional[str]=None, system_id: Optional[str]=None, duration_days: float=1.0, timestep_hours: float=1.0, project_ref: Optional[str]=None, plant_slug: Optional[str]=None, method: str='RK23', t_eval: Optional[List[float]]=None, track: Optional[List[str]]=None, effluent_stream_ids: Optional[List[str]]=None, biogas_stream_ids: Optional[List[str]]=None, report: bool=False, diagram: bool=True, include_components: bool=False, export_state_to: Optional[str]=None, mcp_outputs_dir: Optional[str]=None, run_to_convergence: bool=False, convergence_atol: float=0.1, convergence_rtol: float=0.001, check_interval_days: float=2.0, max_duration_days: Optional[float]=None, dynamic_controls: Optional[Dict[str, Any]]=None, disturbance_schedule: Optional[Dict[str, Any]]=None, target_srt_days: Optional[float]=None, srt_tolerance: float=0.1, max_srt_iterations: int=10, resume_from_checkpoint: Optional[Dict[str, Any]]=None, resume_from_session_checkpoint: bool=False, reconciliation_measurements: Optional[Dict[str, Any]]=None, reconciliation_options: Optional[Dict[str, Any]]=None) -> Dict[str, Any]:
+async def simulate_built_system(session_id: Optional[str]=None, system_id: Optional[str]=None, duration_days: float=1.0, timestep_hours: float=1.0, project_ref: Optional[str]=None, plant_slug: Optional[str]=None, method: str='RK23', t_eval: Optional[List[float]]=None, track: Optional[List[str]]=None, effluent_stream_ids: Optional[List[str]]=None, biogas_stream_ids: Optional[List[str]]=None, report: bool=False, diagram: bool=True, include_components: bool=False, export_state_to: Optional[str]=None, mcp_outputs_dir: Optional[str]=None, run_to_convergence: bool=False, convergence_atol: float=0.1, convergence_rtol: float=0.001, check_interval_days: float=2.0, max_duration_days: Optional[float]=None, dynamic_controls: Optional[Dict[str, Any]]=None, disturbance_schedule: Optional[Dict[str, Any]]=None, target_srt_days: Optional[float]=None, srt_tolerance: float=0.1, max_srt_iterations: int=10, resume_from_checkpoint: Optional[Dict[str, Any]]=None, resume_from_session_checkpoint: bool=False, reconciliation_measurements: Optional[Dict[str, Any]]=None, reconciliation_options: Optional[Dict[str, Any]]=None, element_history: Optional[Dict[str, Any]]=None) -> Dict[str, Any]:
     """Simulate a compiled flowsheet with comprehensive reporting."""
     try:
         import uuid
@@ -1643,113 +1616,7 @@ async def simulate_built_system(session_id: Optional[str]=None, system_id: Optio
             if mcp_outputs_dir:
                 provenance_update['mcp_outputs_dir'] = mcp_outputs_dir
             _save_session_provenance(session_id, provenance_update)
-        sim_config = {'session_id': session_id, 'project_ref': session_project_ref, 'plant_slug': plant_slug, 'duration_days': duration_days, 'timestep_hours': timestep_hours, 'method': method, 't_eval': t_eval, 'track': track, 'effluent_stream_ids': effluent_stream_ids, 'biogas_stream_ids': biogas_stream_ids, 'report': report, 'diagram': diagram, 'include_components': include_components, 'export_state_to': export_state_to, 'mcp_outputs_dir': mcp_outputs_dir, 'run_to_convergence': run_to_convergence, 'convergence_atol': convergence_atol, 'convergence_rtol': convergence_rtol, 'check_interval_days': check_interval_days, 'max_duration_days': max_duration_days, 'dynamic_controls': dynamic_controls, 'disturbance_schedule': disturbance_schedule, 'target_srt_days': target_srt_days, 'srt_tolerance': srt_tolerance, 'max_srt_iterations': max_srt_iterations, 'resume_from_checkpoint': resume_checkpoint_path is not None, 'reconciliation_measurements': reconciliation_measurements, 'reconciliation_options': reconciliation_options}
-        with open(job_dir / 'sim_config.json', 'w') as f:
-            json.dump(sim_config, f, indent=2)
-        python_exe = get_python_executable()
-        cmd = [python_exe, 'qsdsan_engine_mcp.cli.py', 'flowsheet', 'simulate', '--session', session_id, '--output-dir', str(job_dir), '--duration-days', str(duration_days), '--timestep-hours', str(timestep_hours), '--method', method]
-        if t_eval:
-            cmd.extend(['--t-eval', json.dumps(t_eval)])
-        if track:
-            cmd.extend(['--track', json.dumps(track)])
-        if effluent_stream_ids:
-            cmd.extend(['--effluent-streams', json.dumps(effluent_stream_ids)])
-        if biogas_stream_ids:
-            cmd.extend(['--biogas-streams', json.dumps(biogas_stream_ids)])
-        if report:
-            cmd.append('--report')
-        if diagram:
-            cmd.append('--diagram')
-        if include_components:
-            cmd.append('--include-components')
-        if export_state_to:
-            cmd.extend(['--export-state-to', export_state_to])
-        if run_to_convergence:
-            cmd.append('--run-to-convergence')
-            cmd.extend(['--convergence-atol', str(convergence_atol)])
-            cmd.extend(['--convergence-rtol', str(convergence_rtol)])
-            cmd.extend(['--check-interval', str(check_interval_days)])
-            if max_duration_days is not None:
-                cmd.extend(['--max-duration', str(max_duration_days)])
-        if dynamic_controls:
-            cmd.extend(['--dynamic-controls', json.dumps(dynamic_controls)])
-        if disturbance_schedule:
-            cmd.extend(['--disturbance-schedule', json.dumps(disturbance_schedule)])
-        if target_srt_days is not None:
-            cmd.extend(['--target-srt', str(target_srt_days)])
-        if srt_tolerance != 0.1:
-            cmd.extend(['--srt-tolerance', str(srt_tolerance)])
-        if max_srt_iterations != 10:
-            cmd.extend(['--max-srt-iterations', str(max_srt_iterations)])
-        if resume_checkpoint_path is not None:
-            cmd.extend(['--resume-checkpoint-file', str(resume_checkpoint_path)])
-        if reconciliation_measurements:
-            cmd.extend(['--reconciliation-measurements', json.dumps(reconciliation_measurements)])
-        if reconciliation_options:
-            cmd.extend(['--reconciliation-options', json.dumps(reconciliation_options)])
-        cwd = str(Path(__file__).parent.absolute())
-        job = await job_manager.execute(cmd=cmd, cwd=cwd, job_id=job_id, on_complete=_persist_job_on_completion, env={'QSDSAN_ENGINE_SESSIONS_DIR': str(session_manager.sessions_dir)}, what='simulate_built_system', start_checked=True)
-        if job['status'] == 'refused':
-            return {**job['refusal'], 'session_id': session_id}
-        session_manager.record_last_job(session_id, job['id'])
-        return {'job_id': job['id'], 'status': job['status'], 'session_id': session_id, 'duration_days': duration_days, 'message': f"Simulation started. Use get_job_status('{job['id']}') to monitor progress.", 'credibility': {'model_status': 'preliminary', 'decision_grade': 'budgetary', 'validation_basis': 'literature', 'notes': 'QSDsan/BioSTEAM dynamic process model; proposal-stage outputs are preliminary unless calibrated against plant data.'}}
-    except ValueError as e:
-        return public_error(e, code='INVALID_INPUT', session_id=session_id, system_id=system_id)
-    except Exception as e:
-        logger.error(f'simulate_built_system failed: {e}', exc_info=True)
-        return public_error(e, code='SIMULATION_START_FAILED', session_id=session_id, system_id=system_id)
-    try:
-        import uuid
-        if session_id and system_id:
-            return public_error('Provide either session_id or system_id, not both', code='INVALID_INPUT', session_id=session_id, system_id=system_id)
-        if not session_id and (not system_id):
-            return public_error('Must provide either session_id or system_id', code='INVALID_INPUT')
-        if system_id:
-            found_session_id = session_manager.find_session_by_system_id(system_id)
-            if not found_session_id:
-                return public_error(f"No compiled session found with system_id '{system_id}'. Run build_system() first to create a system.", code='SESSION_NOT_FOUND', system_id=system_id)
-            session_id = found_session_id
-        session = session_manager.get_session(session_id)
-        if session.status != 'compiled':
-            return public_error(f"Session status is '{session.status}', must be 'compiled'. Run build_system(session_id='{session_id}', ...) first.", code='SESSION_NOT_COMPILED', session_id=session_id, status=session.status)
-        if target_srt_days is not None:
-            has_seed, biomass_ids, _ = session_has_biomass_seed(session)
-            if not has_seed:
-                return public_error(format_missing_biomass_seed_error(session.primary_model_type, biomass_ids), code='MISSING_BIOMASS_SEED', session_id=session_id, biomass_ids=biomass_ids)
-        job_id = str(uuid.uuid4())[:8]
-        job_dir = _job_dir(job_id)
-        job_dir.mkdir(parents=True, exist_ok=True)
-        session_dir = session_manager._get_session_dir(session_id)
-        import shutil
-        shutil.copy(session_dir / 'session.json', job_dir / 'session.json')
-        if (session_dir / 'build_config.json').exists():
-            shutil.copy(session_dir / 'build_config.json', job_dir / 'build_config.json')
-        resume_checkpoint_path = None
-        resume_requested = bool(resume_from_checkpoint) or resume_from_session_checkpoint
-        if (reconciliation_measurements or reconciliation_options) and (not resume_requested):
-            return public_error('reconciliation_measurements/reconciliation_options require a resume (set resume_from_checkpoint or resume_from_session_checkpoint=True); reconciliation only applies to a restored checkpoint', code='INVALID_INPUT', session_id=session_id)
-        if resume_requested:
-            if target_srt_days is not None or run_to_convergence:
-                return public_error('resume_from_checkpoint is incompatible with target_srt_days or run_to_convergence; resume runs a fixed-duration transient', code='INVALID_INPUT', session_id=session_id)
-            checkpoint_payload = resume_from_checkpoint
-            if checkpoint_payload is None and resume_from_session_checkpoint:
-                checkpoint_payload = session_manager.get_dynamic_checkpoint(session_id)
-            if not checkpoint_payload:
-                return public_error('No checkpoint available to resume from: pass resume_from_checkpoint or persist one to the session (set_dynamic_checkpoint).', code='MISSING_CHECKPOINT', session_id=session_id)
-            resume_checkpoint_path = job_dir / 'resume_checkpoint.json'
-            with open(resume_checkpoint_path, 'w') as f:
-                json.dump(checkpoint_payload, f)
-        session_project_ref = project_ref
-        if not session_project_ref:
-            session_project_ref = _load_session_provenance(session_id).get('project_ref')
-        if session_project_ref or mcp_outputs_dir:
-            provenance_update = {'origin_tool': 'qsdsan-engine-mcp.simulate_built_system'}
-            if session_project_ref:
-                provenance_update['project_ref'] = session_project_ref
-            if mcp_outputs_dir:
-                provenance_update['mcp_outputs_dir'] = mcp_outputs_dir
-            _save_session_provenance(session_id, provenance_update)
-        sim_config = {'session_id': session_id, 'project_ref': session_project_ref, 'plant_slug': plant_slug, 'duration_days': duration_days, 'timestep_hours': timestep_hours, 'method': method, 't_eval': t_eval, 'track': track, 'effluent_stream_ids': effluent_stream_ids, 'biogas_stream_ids': biogas_stream_ids, 'report': report, 'diagram': diagram, 'include_components': include_components, 'export_state_to': export_state_to, 'mcp_outputs_dir': mcp_outputs_dir, 'run_to_convergence': run_to_convergence, 'convergence_atol': convergence_atol, 'convergence_rtol': convergence_rtol, 'check_interval_days': check_interval_days, 'max_duration_days': max_duration_days, 'dynamic_controls': dynamic_controls, 'disturbance_schedule': disturbance_schedule, 'target_srt_days': target_srt_days, 'srt_tolerance': srt_tolerance, 'max_srt_iterations': max_srt_iterations, 'resume_from_checkpoint': resume_checkpoint_path is not None, 'reconciliation_measurements': reconciliation_measurements, 'reconciliation_options': reconciliation_options}
+        sim_config = {'session_id': session_id, 'project_ref': session_project_ref, 'plant_slug': plant_slug, 'duration_days': duration_days, 'timestep_hours': timestep_hours, 'method': method, 't_eval': t_eval, 'track': track, 'effluent_stream_ids': effluent_stream_ids, 'biogas_stream_ids': biogas_stream_ids, 'report': report, 'diagram': diagram, 'include_components': include_components, 'export_state_to': export_state_to, 'mcp_outputs_dir': mcp_outputs_dir, 'run_to_convergence': run_to_convergence, 'convergence_atol': convergence_atol, 'convergence_rtol': convergence_rtol, 'check_interval_days': check_interval_days, 'max_duration_days': max_duration_days, 'dynamic_controls': dynamic_controls, 'disturbance_schedule': disturbance_schedule, 'target_srt_days': target_srt_days, 'srt_tolerance': srt_tolerance, 'max_srt_iterations': max_srt_iterations, 'resume_from_checkpoint': resume_checkpoint_path is not None, 'reconciliation_measurements': reconciliation_measurements, 'reconciliation_options': reconciliation_options, 'element_history': element_history}
         with open(job_dir / 'sim_config.json', 'w') as f:
             json.dump(sim_config, f, indent=2)
         python_exe = get_python_executable()
@@ -1793,8 +1660,14 @@ async def simulate_built_system(session_id: Optional[str]=None, system_id: Optio
             cmd.extend(['--reconciliation-measurements', json.dumps(reconciliation_measurements)])
         if reconciliation_options:
             cmd.extend(['--reconciliation-options', json.dumps(reconciliation_options)])
+        if element_history is not None:
+            history_file = job_dir / 'element_history.json'
+            history_file.write_text(json.dumps(element_history, allow_nan=False))
+            cmd.extend(['--element-history-file', str(history_file.resolve())])
         cwd = str(Path(__file__).parent.absolute())
-        job = await job_manager.execute(cmd=cmd, cwd=cwd, job_id=job_id, on_complete=None, env={'QSDSAN_ENGINE_SESSIONS_DIR': str(session_manager.sessions_dir)})
+        job = await job_manager.execute(cmd=cmd, cwd=cwd, job_id=job_id, on_complete=None, env={'QSDSAN_ENGINE_SESSIONS_DIR': str(session_manager.sessions_dir)}, what='simulate_built_system', start_checked=True)
+        if job['status'] == 'refused':
+            return {**job['refusal'], 'session_id': session_id}
         session_manager.record_last_job(session_id, job['id'])
         return {'job_id': job['id'], 'status': job['status'], 'session_id': session_id, 'duration_days': duration_days, 'message': f"Simulation started. Use get_job_status('{job['id']}') to monitor progress.", 'credibility': {'model_status': 'preliminary', 'decision_grade': 'budgetary', 'validation_basis': 'literature', 'notes': 'QSDsan/BioSTEAM dynamic process model; proposal-stage outputs are preliminary unless calibrated against plant data.'}}
     except ValueError as e:
