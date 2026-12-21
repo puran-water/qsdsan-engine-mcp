@@ -203,6 +203,8 @@ def _compile_public_engineering_inputs(spec: UnitSpec, engineering_inputs: Optio
         if value is None:
             if field_spec.required:
                 errors.append(f'Missing required engineering input: {name}')
+            elif name == 'aeration' and name in provided and field_spec.target.startswith('params.'):
+                params[field_spec.target.partition('.')[2]] = None
             continue
         if field_spec.target == 'source_spec':
             if not isinstance(value, dict):

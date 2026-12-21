@@ -1344,7 +1344,7 @@ def _create_san_unit(unit_id: str, config: 'UnitConfig', stream_registry: Dict[s
         elif len(valid_ins) > 1:
             kwargs['ins'] = valid_ins
     for param, value in config.params.items():
-        if value is not None:
+        if value is not None or param == 'aeration':
             kwargs[param] = value
     if getattr(config, 'aux_config', None):
         kwargs['aux_config'] = config.aux_config

@@ -76,6 +76,8 @@ def _dynamic_engineering_inputs(seed: SimulationSeed, unit_type: str, model_type
         if seed.unit_type == 'CSTR_Injection' or seed.influent_component_hints.get('aerated'):
             converted['aeration'] = float(raw.get('do_mg_l') or raw.get('DO') or 2.0)
             converted['DO_ID'] = 'S_O2' if model_type != 'ASM1' else 'S_O'
+        elif seed.influent_component_hints.get('aerated') is False:
+            converted['aeration'] = None
     elif unit_type == 'CompletelyMixedMBR':
         copy_if_present('V_max')
         copy_if_present('volume_m3', 'V_max')
@@ -86,7 +88,10 @@ def _dynamic_engineering_inputs(seed: SimulationSeed, unit_type: str, model_type
         converted.setdefault('aeration', 2.0)
         converted.setdefault('DO_ID', 'S_O2' if model_type != 'ASM1' else 'S_O')
         converted.setdefault('gas_stripping', False)
-    elif unit_type == 'Splitter':
+    if unit_type in ('CSTR', 'CompletelyMixedMBR') and 'aeration' in raw and (raw['aeration'] is None):
+        converted['aeration'] = None
+        converted.pop('DO_ID', None)
+    if unit_type == 'Splitter':
         copy_if_present('split')
     elif unit_type == 'FlatBottomCircularClarifier':
         for key in ('surface_area', 'height', 'underflow', 'wastage', 'X_threshold', 'v_max', 'v_max_practical', 'N_layer', 'feed_layer'):
