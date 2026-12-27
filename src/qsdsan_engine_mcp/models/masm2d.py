@@ -16,13 +16,14 @@ kinetics. The extra species are inert w.r.t. ASM2d kinetics but participate
 in chemical precipitation equilibria (handled externally).
 
 Usage:
-    from models.masm2d import DEFAULT_MASM2D_KWARGS, DEFAULT_MASM2D_DOMESTIC_WW
+    from models.asm2d import DEFAULT_ASM2D_KWARGS  # the biological kinetics, unchanged
+    from models.masm2d import DEFAULT_MASM2D_DOMESTIC_WW
     from models.masm2d import create_masm2d_components
 """
 import logging
 from typing import Dict, Any
+from .asm2d import DEFAULT_ASM2D_KWARGS as DEFAULT_MASM2D_KWARGS
 logger = logging.getLogger(__name__)
-DEFAULT_MASM2D_KWARGS: Dict[str, float] = {'iN_SI': 0.01, 'iN_SF': 0.03, 'iN_XI': 0.02, 'iN_XS': 0.04, 'iN_BM': 0.07, 'iP_SI': 0.0, 'iP_SF': 0.01, 'iP_XI': 0.01, 'iP_XS': 0.01, 'iP_BM': 0.02, 'iTSS_XI': 0.75, 'iTSS_XS': 0.75, 'iTSS_BM': 0.9, 'f_SI': 0.0, 'Y_H': 0.625, 'f_XI_H': 0.1, 'Y_PAO': 0.625, 'Y_PO4': 0.4, 'Y_PHA': 0.2, 'f_XI_PAO': 0.1, 'Y_A': 0.24, 'f_XI_AUT': 0.1, 'K_h': 3.0, 'eta_fe': 0.4, 'K_O2': 0.2, 'K_X': 0.1, 'mu_H': 6.0, 'q_fe': 3.0, 'b_H': 0.4, 'K_O2_H': 0.05, 'K_F': 4.0, 'K_fe': 4.0, 'K_A_H': 4.0, 'K_NH4_H': 0.05, 'K_P_H': 0.01, 'K_ALK_H': 0.1, 'q_PHA': 3.0, 'q_PP': 1.5, 'mu_PAO': 1.0, 'b_PAO': 0.2, 'b_PP': 0.2, 'b_PHA': 0.2, 'K_O2_PAO': 0.2, 'K_A_PAO': 4.0, 'K_NH4_PAO': 0.05, 'K_PS': 0.2, 'K_P_PAO': 0.01, 'K_ALK_PAO': 0.1, 'K_PP': 0.01, 'K_MAX': 0.34, 'K_IPP': 0.02, 'K_PHA': 0.01, 'mu_AUT': 1.0, 'b_AUT': 0.15, 'K_O2_AUT': 0.5, 'K_NH4_AUT': 1.0, 'K_ALK_AUT': 0.5, 'K_P_AUT': 0.01, 'k_PRE': 1.0, 'k_RED': 0.6, 'K_ALK_PRE': 0.5, 'eta_NO3': 0.5, 'eta_NO3_H': 0.5, 'eta_NO3_PAO': 0.5, 'K_NO3_H': 0.8, 'K_NO3': 0.8, 'K_NO3_PAO': 0.8}
 DEFAULT_MASM2D_DOMESTIC_WW: Dict[str, float] = {'S_O2': 0.0, 'S_I': 10, 'X_I': 120, 'S_F': 75, 'S_A': 20, 'S_NH4': 17, 'S_NO3': 0.5, 'S_PO4': 9, 'X_S': 100, 'X_H': 5, 'X_PAO': 5, 'X_PP': 0, 'X_PHA': 10, 'X_AUT': 5, 'H2O': 1000000.0, 'S_IC': 48, 'S_K': 15, 'S_Mg': 10, 'S_Ca': 50, 'S_Na': 80, 'S_Cl': 100, 'S_N2': 0, 'X_CaCO3': 0, 'X_struv': 0, 'X_newb': 0, 'X_ACP': 0, 'X_MgCO3': 0, 'X_AlOH': 0, 'X_AlPO4': 0, 'X_FeOH': 0, 'X_FePO4': 0}
 
 def create_masm2d_components(set_thermo: bool=True):

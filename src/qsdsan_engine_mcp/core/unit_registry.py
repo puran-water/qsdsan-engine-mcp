@@ -1,7 +1,7 @@
 """
 Unit Registry - Comprehensive SanUnit type definitions and validation.
 
-This module provides the UNIT_REGISTRY with 35+ unit types from QSDsan,
+This module provides the UNIT_REGISTRY, every unit type the engine offers (QSDsan's and the engine's own),
 categorized by function and validated against model compatibility.
 
 Usage:
